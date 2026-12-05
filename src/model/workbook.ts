@@ -7,6 +7,7 @@
  * recalc pass when their shape changes.
  */
 import { parseFormula, type FormulaNode } from "../formula/ast.js";
+import { parseA1, parseA1Range } from "./address.js";
 import { FormulaEvaluator } from "../formula/evaluator.js";
 import type { EvaluationContext } from "../formula/functions-types.js";
 import { createBuiltinFunctions } from "../functions/builtins.js";
@@ -415,6 +416,9 @@ export class Workbook {
           // value is not read; the returned cells are the value dependencies.
           this.addOffsetDeps(node, sheetId, deps, flags);
           for (const arg of node.args.slice(1)) this.collectDeps(arg, sheetId, row, col, deps, flags);
+        } else if (upper === "INDIRECT") {
+          this.addIndirectDeps(node, sheetId, deps, flags);
+          for (const arg of node.args) this.collectDeps(arg, sheetId, row, col, deps, flags);
         } else {
           for (const arg of node.args) this.collectDeps(arg, sheetId, row, col, deps, flags);
         }
@@ -474,6 +478,39 @@ export class Workbook {
   private offsetArgumentNumber(node: FormulaNode | undefined, defaultValue: number): number | undefined {
     if (!node || node.kind === "missing") return defaultValue;
     return this.constantNumber(node);
+  }
+
+  private addIndirectDeps(
+    node: Extract<FormulaNode, { kind: "function" }>,
+    sheetId: number,
+    deps: Set<string>,
+    flags: DependencyFlags,
+  ): void {
+    const textNode = node.args[0];
+    if (!textNode || textNode.kind !== "literal" || typeof textNode.value !== "string") return;
+    const styleNode = node.args[1];
+    if (styleNode && styleNode.kind === "literal" && styleNode.value === false) return;
+    let text = textNode.value.trim();
+    let sheet = sheetId;
+    const bang = text.lastIndexOf("!");
+    if (bang >= 0) {
+      const sheetName = text.slice(0, bang).replace(/^'|'$/g, "").replace(/''/g, "'");
+      const resolved = this.sheetId(sheetName);
+      if (resolved === undefined) return;
+      sheet = resolved;
+      text = text.slice(bang + 1);
+    }
+    try {
+      if (text.includes(":")) {
+        const range = parseA1Range(text);
+        this.addRectDep({ sheetId: sheet, ...range }, deps, flags);
+      } else {
+        const address = parseA1(text);
+        deps.add(this.globalKey(sheet, address.row, address.column));
+      }
+    } catch {
+      // Dynamic or invalid INDIRECT text has no statically known precedent.
+    }
   }
 
   private addOffsetDeps(

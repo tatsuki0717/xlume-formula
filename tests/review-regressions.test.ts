@@ -21,6 +21,20 @@ describe("review regression fixes", () => {
   });
 
 
+  it("tracks constant INDIRECT chains in calculation order", () => {
+    const wb = new Workbook();
+    const sheet = wb.addSheet();
+    wb.setFormula(sheet, 0, 1, '=INDIRECT("A1")');
+    wb.setFormula(sheet, 0, 2, '=INDIRECT("B1")');
+    wb.setFormula(sheet, 0, 3, "=C1*2");
+    wb.setValue(sheet, 0, 0, num(2));
+    expect(wb.getValue(sheet, 0, 2)).toEqual(num(2));
+    expect(wb.getValue(sheet, 0, 3)).toEqual(num(4));
+    wb.setValue(sheet, 0, 0, num(3));
+    expect(wb.getValue(sheet, 0, 2)).toEqual(num(3));
+    expect(wb.getValue(sheet, 0, 3)).toEqual(num(6));
+  });
+
   it("does not treat an OFFSET anchor covered by the spill as a value dependency", () => {
     const wb = new Workbook();
     const sheet = wb.addSheet();
