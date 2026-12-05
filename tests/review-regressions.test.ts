@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { XlumeFormulaEngine } from "../src/index.js";
 import { Workbook } from "../src/model/workbook.js";
-import { err, ExcelErrorCode, num } from "../src/model/value.js";
+import { err, ExcelErrorCode, num, str } from "../src/model/value.js";
 
 describe("review regression fixes", () => {
   it("chooses the nearest text value in XLOOKUP approximate modes", () => {
@@ -46,6 +46,49 @@ describe("review regression fixes", () => {
     const r1c1Sheet = r1c1.addSheet();
     r1c1.setFormula(r1c1Sheet, 0, 0, '=IFERROR(INDIRECT("A1",0),42)');
     expect(r1c1.getValue(r1c1Sheet, 0, 0)).toEqual(num(42));
+  });
+
+
+  it("recalculates INDIRECT when its address text and target are both dynamic", () => {
+    const wb = new Workbook();
+    const sheet = wb.addSheet();
+    wb.setFormula(sheet, 0, 3, "=INDIRECT(C1)");
+    wb.setValue(sheet, 0, 2, str("B1"));
+    wb.setFormula(sheet, 0, 1, '=INDIRECT("A1")');
+    wb.setFormula(sheet, 0, 4, "=D1*2");
+    wb.setValue(sheet, 0, 0, num(2));
+    expect(wb.getValue(sheet, 0, 3)).toEqual(num(2));
+    expect(wb.getValue(sheet, 0, 4)).toEqual(num(4));
+    wb.setValue(sheet, 0, 0, num(3));
+    expect(wb.getValue(sheet, 0, 1)).toEqual(num(3));
+    expect(wb.getValue(sheet, 0, 3)).toEqual(num(3));
+    expect(wb.getValue(sheet, 0, 4)).toEqual(num(6));
+  });
+
+  it("recalculates INDIRECT range aggregates after volatile cells in the range", () => {
+    const wb = new Workbook();
+    const sheet = wb.addSheet();
+    wb.setFormula(sheet, 0, 2, '=SUM(INDIRECT("B1:B1"))');
+    wb.setFormula(sheet, 0, 1, '=INDIRECT("A1")');
+    wb.setValue(sheet, 0, 0, num(2));
+    expect(wb.getValue(sheet, 0, 2)).toEqual(num(2));
+    wb.setValue(sheet, 0, 0, num(3));
+    expect(wb.getValue(sheet, 0, 1)).toEqual(num(3));
+    expect(wb.getValue(sheet, 0, 2)).toEqual(num(3));
+  });
+
+  it("detects executed INDIRECT self-references without flagging inactive branches", () => {
+    const circular = new Workbook();
+    const circularSheet = circular.addSheet();
+    circular.setFormula(circularSheet, 0, 0, '=INDIRECT("A1")');
+    expect(circular.getValue(circularSheet, 0, 0)).toEqual(num(0));
+    expect(circular.circularReferences()).toEqual([{ sheetId: circularSheet, row: 0, column: 0 }]);
+
+    const iterative = new Workbook();
+    const iterativeSheet = iterative.addSheet();
+    iterative.setCalculationOptions({ iterateEnabled: true, iterateCount: 10 });
+    iterative.setFormula(iterativeSheet, 0, 0, '=INDIRECT("A1")+1');
+    expect(iterative.getValue(iterativeSheet, 0, 0)).toEqual(num(10));
   });
 
   it("does not treat an OFFSET anchor covered by the spill as a value dependency", () => {

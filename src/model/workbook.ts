@@ -106,6 +106,17 @@ export class Workbook {
   private rangeDeps = new Map<string, RangeDependency[]>();
   /** Order-only dynamic precedents (not circular-reference evidence). */
   private orderDeps = new Map<string, Set<string>>();
+  /** Cells actually read during the latest evaluation of each formula. */
+  private runtimeCellDeps = new Map<string, Set<string>>();
+  /** Large ranges actually read during the latest evaluation of each formula. */
+  private runtimeCompactRangeDeps = new Map<string, RangeDependency[]>();
+  /** All range reads retained for same-pass staleness checks. */
+  private runtimeReadRanges = new Map<string, RangeDependency[]>();
+  /** Monotonic clock used to detect values written after a reader completed. */
+  private calculationClock = 0;
+  private writeSequences = new Map<string, number>();
+  private completionSequences = new Map<string, number>();
+  private recentWrites: Array<{ address: WorkbookCellAddress; sequence: number }> = [];
   /** Formula cells that contain volatile functions. */
   private volatileCells = new Set<string>();
   /** Formula cells whose formula references their own cell (self-loop,
@@ -249,25 +260,22 @@ export class Workbook {
     // cells to 0 and calculates everything else against that. With
     // iteration on, cycle cells are re-evaluated until the largest change
     // in a pass falls below iterateDelta, at most iterateCount passes.
-    const cycleCells = this.findCycleCells(dirty);
-    const iterate = this.calcOptions.iterateEnabled && cycleCells.size > 0;
+    let cycleCells = this.findCycleCells(dirty);
     if (cycleCells.size > 0 && !this.calcOptions.iterateEnabled) {
-      for (const key of cycleCells) {
-        const { sheetId, row, column } = this.parseGlobalKey(key);
-        const cell = this.cells.get(sheetId)?.get(cellKey(row, column));
-        if (cell) cell.value = num(0);
-        dirty.delete(key);
-      }
+      this.pinCycleCells(cycleCells, dirty);
     }
 
-    const maxPasses = iterate
+    const maxPasses = this.calcOptions.iterateEnabled
       ? Math.max(1, this.calcOptions.iterateCount)
       : Math.max(1, this.formulaCells.size + 1);
-    for (let pass = 0; pass < maxPasses; pass++) {
+    let active = new Set(dirty);
+    this.recentWrites = [];
+
+    for (let pass = 0; pass < maxPasses && active.size > 0; pass++) {
       this.spillChanged = false;
-      const order = this.topologicalOrder(dirty);
-      let changed = false;
-      let cycleMaxChange = 0;
+      const order = this.topologicalOrder(active);
+      const passChanges = new Map<string, number>();
+      const evaluated: string[] = [];
       for (const key of order) {
         if (!this.formulaCells.has(key)) continue;
         const { sheetId, row, column } = this.parseGlobalKey(key);
@@ -275,29 +283,105 @@ export class Workbook {
         if (!cell) continue;
         const oldValue = cell.value;
         const newValue = this.evaluateCell(sheetId, row, column);
+        evaluated.push(key);
         if (!valuesEqual(oldValue, newValue)) {
           cell.value = newValue;
-          changed = true;
-          if (cycleCells.has(key)) {
-            cycleMaxChange = Math.max(
-              cycleMaxChange,
-              oldValue?.kind === "number" && newValue.kind === "number"
-                ? Math.abs(newValue.value - oldValue.value)
-                : Number.POSITIVE_INFINITY,
-            );
-          }
+          this.markCellWritten(key);
+          passChanges.set(
+            key,
+            oldValue?.kind === "number" && newValue.kind === "number"
+              ? Math.abs(newValue.value - oldValue.value)
+              : Number.POSITIVE_INFINITY,
+          );
           for (const dep of this.dependents.get(key) ?? []) dirty.add(dep);
         }
       }
-      if (iterate && cycleMaxChange < this.calcOptions.iterateDelta && !this.spillChanged) break;
-      if (!iterate && !this.spillChanged) break;
-      if (!changed && !this.spillChanged) break;
-      // A spill shape changed or a volatile/dynamic value changed:
-      // recompute all formula cells that might be affected by spills.
-      if (this.spillChanged) {
-        for (const key of this.formulaCells) dirty.add(key);
+
+      // INDIRECT/OFFSET reads are data-dependent, so a dynamic cycle can be
+      // discovered only after evaluating a pass. Add those edges before
+      // deciding whether circular cells must be pinned or iterated.
+      cycleCells = this.findCycleCells(dirty);
+      const iterate = this.calcOptions.iterateEnabled && cycleCells.size > 0;
+      if (cycleCells.size > 0 && !this.calcOptions.iterateEnabled) {
+        this.pinCycleCells(cycleCells, dirty);
       }
+
+      let cycleMaxChange = 0;
+      for (const key of cycleCells) {
+        cycleMaxChange = Math.max(cycleMaxChange, passChanges.get(key) ?? 0);
+      }
+      const stale = this.staleReaders(evaluated, cycleCells);
+      const nextActive = new Set<string>(stale);
+      if (iterate) {
+        for (const key of cycleCells) nextActive.add(key);
+      }
+      if (this.spillChanged) {
+        for (const key of this.formulaCells) nextActive.add(key);
+      }
+      for (const key of nextActive) dirty.add(key);
+
+      if (nextActive.size === 0) break;
+      if (iterate && stale.size === 0 && cycleMaxChange < this.calcOptions.iterateDelta && !this.spillChanged) break;
+      active = nextActive;
     }
+  }
+
+  private pinCycleCells(cycleCells: Set<string>, dirty: Set<string>): void {
+    for (const key of cycleCells) {
+      const { sheetId, row, column } = this.parseGlobalKey(key);
+      const cell = this.cells.get(sheetId)?.get(cellKey(row, column));
+      if (cell && !valuesEqual(cell.value, num(0))) {
+        cell.value = num(0);
+        this.markCellWritten(key);
+      }
+      dirty.delete(key);
+    }
+  }
+
+  private markCellWritten(key: string): void {
+    const sequence = ++this.calculationClock;
+    this.writeSequences.set(key, sequence);
+    this.recentWrites.push({ address: this.parseGlobalKey(key), sequence });
+  }
+
+  private staleReaders(evaluated: string[], cycleCells: Set<string>): Set<string> {
+    const stale = new Set<string>();
+    const writes = this.recentWrites;
+    for (const key of evaluated) {
+      // Cycle cells are either pinned (iteration off) or intentionally
+      // re-evaluated (iteration on), not merely reordered and retried.
+      if (cycleCells.has(key)) continue;
+      const completed = this.completionSequences.get(key);
+      if (completed === undefined) continue;
+      let isStale = false;
+      for (const dep of this.runtimeCellDeps.get(key) ?? []) {
+        const owner = this.spills.get(dep) ?? dep;
+        if ((this.writeSequences.get(owner) ?? 0) > completed) {
+          isStale = true;
+          break;
+        }
+      }
+      if (!isStale) {
+        for (const range of this.runtimeReadRanges.get(key) ?? []) {
+          if (
+            writes.some(
+              (write) =>
+                write.sequence > completed &&
+                this.rangeContains(range, write.address.row, write.address.column, write.address.sheetId),
+            ) ||
+            [...this.spillRegions].some(
+              ([owner, region]) =>
+                this.rangesIntersect(range, region) && (this.writeSequences.get(owner) ?? 0) > completed,
+            )
+          ) {
+            isStale = true;
+            break;
+          }
+        }
+      }
+      if (isStale) stale.add(key);
+    }
+    return stale;
   }
 
   private addWithDependents(key: string, set: Set<string>): void {
@@ -680,7 +764,10 @@ export class Workbook {
     for (const dep of this.deps.get(key) ?? []) {
       out.add(this.spills.get(dep) ?? dep);
     }
-    const ranges = this.rangeDeps.get(key) ?? [];
+    for (const dep of this.runtimeCellDeps.get(key) ?? []) {
+      out.add(this.spills.get(dep) ?? dep);
+    }
+    const ranges = [...(this.rangeDeps.get(key) ?? []), ...(this.runtimeCompactRangeDeps.get(key) ?? [])];
     if (ranges.length > 0) {
       for (const formulaKey of this.formulaCells) {
         const address = this.parseGlobalKey(formulaKey);
@@ -725,6 +812,10 @@ export class Workbook {
     this.selfRefs.delete(key);
     this.rangeDeps.delete(key);
     this.orderDeps.delete(key);
+    this.runtimeCellDeps.delete(key);
+    this.runtimeCompactRangeDeps.delete(key);
+    this.runtimeReadRanges.delete(key);
+    this.completionSequences.delete(key);
   }
 
   private ensureCell(sheetId: number, row: number, col: number): Cell {
@@ -805,15 +896,35 @@ export class Workbook {
     return out;
   }
 
-  private contextFor(sheetId: number, row: number, col: number): EvaluationContext {
+  private contextFor(
+    sheetId: number,
+    row: number,
+    col: number,
+    recorder?: {
+      cell(key: string): void;
+      range(range: RangeDependency): void;
+    },
+  ): EvaluationContext {
     const sheetName = this.sheets.get(sheetId)?.name;
     return {
       sheetId,
       sheetName,
       row,
       column: col,
-      getCell: (s, r, c) => this.getCell(s, r, c),
-      getRangeValues: (s, sr, sc, er, ec) => this.getRangeValues(s, sr, sc, er, ec),
+      getCell: (s, r, c) => {
+        const value = this.getCell(s, r, c);
+        const id = this.resolveSheet(s);
+        if (recorder && id !== undefined && r >= 0 && c >= 0) recorder.cell(this.globalKey(id, r, c));
+        return value;
+      },
+      getRangeValues: (s, sr, sc, er, ec) => {
+        const values = this.getRangeValues(s, sr, sc, er, ec);
+        const id = this.resolveSheet(s);
+        if (recorder && id !== undefined && er >= sr && ec >= sc) {
+          recorder.range({ sheetId: id, startRow: sr, startColumn: sc, endRow: er, endColumn: ec });
+        }
+        return values;
+      },
       getFormulaText: (s, r, c) => {
         const id = this.resolveSheet(s);
         return id === undefined ? undefined : this.getFormulaText(id, r, c);
@@ -845,9 +956,16 @@ export class Workbook {
   private evaluateCell(sheetId: number, row: number, col: number): ExcelValue {
     const cell = this.cells.get(sheetId)?.get(cellKey(row, col));
     if (!cell || !cell.formula) return cell?.value ?? BLANK;
+    const key = this.globalKey(sheetId, row, col);
+    const readCells = new Set<string>();
+    const readRanges: RangeDependency[] = [];
+    const recorder = {
+      cell: (readKey: string) => readCells.add(readKey),
+      range: (range: RangeDependency) => readRanges.push(range),
+    };
     try {
       const node = parseFormula(cell.formula);
-      const ctx = this.contextFor(sheetId, row, col);
+      const ctx = this.contextFor(sheetId, row, col, recorder);
       const value = this.evaluator.evaluate(node, ctx);
       if (value.kind === "array") {
         return this.applySpill(sheetId, row, col, value);
@@ -856,7 +974,35 @@ export class Workbook {
       return value;
     } catch {
       return err(ExcelErrorCode.Value);
+    } finally {
+      this.commitRuntimeReads(key, readCells, readRanges);
     }
+  }
+
+  private commitRuntimeReads(key: string, readCells: Set<string>, readRanges: RangeDependency[]): void {
+    const cellDeps = new Set(readCells);
+    const compactRanges: RangeDependency[] = [];
+    for (const range of readRanges) {
+      const rows = range.endRow - range.startRow + 1;
+      const columns = range.endColumn - range.startColumn + 1;
+      if (rows <= 0 || columns <= 0) continue;
+      if (rows * columns <= 1024) {
+        for (let r = range.startRow; r <= range.endRow; r++) {
+          for (let c = range.startColumn; c <= range.endColumn; c++) {
+            cellDeps.add(this.globalKey(range.sheetId, r, c));
+          }
+        }
+      } else {
+        compactRanges.push(range);
+      }
+    }
+    if (cellDeps.size > 0) this.runtimeCellDeps.set(key, cellDeps);
+    else this.runtimeCellDeps.delete(key);
+    if (compactRanges.length > 0) this.runtimeCompactRangeDeps.set(key, compactRanges);
+    else this.runtimeCompactRangeDeps.delete(key);
+    if (readRanges.length > 0) this.runtimeReadRanges.set(key, readRanges);
+    else this.runtimeReadRanges.delete(key);
+    this.completionSequences.set(key, ++this.calculationClock);
   }
 
   private applySpill(sheetId: number, row: number, col: number, arr: ArrayValue): ExcelValue {

@@ -182,6 +182,18 @@ export class FormulaEvaluator {
       }
       case "function": {
         const upper = node.name.toUpperCase();
+        if (upper === "IF") {
+          return this.evalIf(node.args, ctx);
+        }
+        if (upper === "IFERROR") {
+          return this.evalIfError(node.args, ctx);
+        }
+        if (upper === "IFNA") {
+          return this.evalIfNa(node.args, ctx);
+        }
+        if (upper === "CHOOSE") {
+          return this.evalChoose(node.args, ctx);
+        }
         if (upper === "INDIRECT") {
           return this.evalIndirect(node.args, ctx);
         }
@@ -440,6 +452,41 @@ export class FormulaEvaluator {
 
   evaluateText(formula: string, ctx: EvaluationContext): ExcelValue {
     return this.evaluate(parseFormula(formula), ctx);
+  }
+  private functionArgument(args: FormulaNode[], index: number, ctx: EvaluationContext): ExcelValue {
+    const node = args[index];
+    if (!node) return omitted();
+    if (node.kind === "missing") return omitted();
+    return this.evaluate(node, ctx);
+  }
+
+  private evalIf(args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
+    // IF is lazy: the unused branch is not calculated and therefore cannot
+    // create a dynamic circular reference merely by appearing in the formula.
+    const c = excelCoerceBoolean(this.functionArgument(args, 0, ctx));
+    if (c.kind === "error") return c;
+    if (c.kind === "boolean" && c.value) return args[1] ? this.functionArgument(args, 1, ctx) : num(0);
+    return args[2] ? this.functionArgument(args, 2, ctx) : bool(false);
+  }
+
+  private evalIfError(args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
+    const value = this.functionArgument(args, 0, ctx);
+    if (value.kind === "error") return this.functionArgument(args, 1, ctx);
+    return value;
+  }
+
+  private evalIfNa(args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
+    const value = this.functionArgument(args, 0, ctx);
+    if (value.kind === "error" && value.code === ExcelErrorCode.NA) return this.functionArgument(args, 1, ctx);
+    return value;
+  }
+
+  private evalChoose(args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
+    const idx = excelCoerceNumber(this.functionArgument(args, 0, ctx));
+    if (idx.kind !== "number") return idx;
+    const i = Math.floor(idx.value);
+    if (i < 1 || i >= args.length) return err(ExcelErrorCode.Value);
+    return this.functionArgument(args, i, ctx);
   }
 
   private evalIndirect(args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
