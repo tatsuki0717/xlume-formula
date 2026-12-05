@@ -29,6 +29,13 @@ describe("review regression fixes", () => {
     wb.setValue(sheet, 1, 0, num(15));
     expect(wb.getValue(sheet, 1, 2)).toEqual(num(25));
     expect(wb.getValue(sheet, 0, 3)).toEqual(num(25));
+
+    const ranged = new Workbook();
+    const rangedSheet = ranged.addSheet();
+    ranged.setFormula(rangedSheet, 0, 2, "=A1:A2+10");
+    ranged.setFormula(rangedSheet, 0, 3, "=SUM(C2:C2000)");
+    ranged.setValue(rangedSheet, 1, 0, num(15));
+    expect(ranged.getValue(rangedSheet, 0, 3)).toEqual(num(25));
   });
 
   it("rejects out-of-range date serials instead of looping", () => {

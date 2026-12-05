@@ -92,6 +92,8 @@ export class Workbook {
   private spills = new Map<string, string>();
   /** Reverse spill index: origin key -> keys currently occupied by its spill. */
   private spillTargets = new Map<string, Set<string>>();
+  /** Bounding rectangles of active spills, keyed by origin. */
+  private spillRegions = new Map<string, RangeDependency>();
   // Named values/ranges. Names stored upper-case.
   private names = new Map<string, ExcelValue | FormulaNode>();
 
@@ -524,6 +526,16 @@ export class Workbook {
     flags.ranges.push(range);
   }
 
+  private rangesIntersect(a: RangeDependency, b: RangeDependency): boolean {
+    return (
+      a.sheetId === b.sheetId &&
+      a.startRow <= b.endRow &&
+      a.endRow >= b.startRow &&
+      a.startColumn <= b.endColumn &&
+      a.endColumn >= b.startColumn
+    );
+  }
+
   private rangeContains(range: RangeDependency, row: number, column: number, sheetId: number): boolean {
     return (
       range.sheetId === sheetId &&
@@ -558,6 +570,11 @@ export class Workbook {
         if (ranges.some((range) => this.rangeContains(range, address.row, address.column, address.sheetId))) {
           out.add(formulaKey);
         }
+      }
+      // A compact range can start inside a spill even when the spill origin is
+      // outside the range. Order the owner before formulas over that range.
+      for (const [owner, region] of this.spillRegions) {
+        if (ranges.some((range) => this.rangesIntersect(range, region))) out.add(owner);
       }
     }
     cache?.set(key, out);
@@ -761,7 +778,16 @@ export class Workbook {
     if (!changed) return arr;
 
     this.clearSpill(sheetId, row, col);
-    if (desired.size > 0) this.spillTargets.set(originKey, new Set(desired));
+    if (desired.size > 0) {
+      this.spillTargets.set(originKey, new Set(desired));
+      this.spillRegions.set(originKey, {
+        sheetId,
+        startRow: row,
+        startColumn: col,
+        endRow,
+        endColumn: endCol,
+      });
+    }
     for (const key of desired) this.spills.set(key, originKey);
     this.spillChanged = true;
     return arr;
@@ -781,6 +807,7 @@ export class Workbook {
     const removed = this.spillTargets.get(originKey);
     if (!removed || removed.size === 0) return;
     this.spillTargets.delete(originKey);
+    this.spillRegions.delete(originKey);
     for (const key of removed) this.spills.delete(key);
     this.spillChanged = true;
     // Blockers for this origin are no longer blocked by this origin.
