@@ -927,7 +927,9 @@ export function registerMissingFunctions(add: (f: ExcelFunction) => void, reg: F
     "GROUPBY", "PIVOTBY",
   ];
   for (const name of evaluatorFunctions) {
-    add(fn(name, "none", () => err(ExcelErrorCode.NA)));
+    // CELL can report formatting/workbook state that is not represented in
+    // the dependency graph, so Excel treats it as volatile.
+    add(fn(name, name === "CELL" ? "volatile" : "none", () => err(ExcelErrorCode.NA)));
   }
 
   const stubNames: string[] = [
