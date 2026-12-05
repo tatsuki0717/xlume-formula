@@ -5,6 +5,10 @@ function escapeRegExpChar(ch: string): string {
   return ch.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 }
 
+export function matchesWildcardPattern(value: string, pattern: string): boolean {
+  return wildcardPatternToRegExp(pattern).test(value);
+}
+
 function wildcardPatternToRegExp(pattern: string): RegExp {
   let source = "^";
   for (let i = 0; i < pattern.length; i++) {

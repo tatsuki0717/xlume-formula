@@ -156,11 +156,73 @@ function inverseMatrix(m: number[][]): number[][] | undefined {
   return inv;
 }
 
-function regexFor(pattern: string, caseInsensitive: boolean): RegExp {
+function regexFor(pattern: string, caseInsensitive: boolean, global = false): RegExp {
   // Strip leading and trailing / if present
   let p = pattern;
   if (p.startsWith("/") && p.endsWith("/")) p = p.slice(1, -1);
-  return new RegExp(p, caseInsensitive ? "i" : "");
+  return new RegExp(p, `${global ? "g" : ""}${caseInsensitive ? "i" : ""}`);
+}
+
+interface RegexMatch {
+  index: number;
+  text: string;
+  groups: Array<string | undefined>;
+  namedGroups?: Record<string, string | undefined>;
+}
+
+function regexCaseInsensitive(pattern: string, caseSensitivity: number): { pattern: string; insensitive: boolean } {
+  let p = pattern;
+  let insensitive = caseSensitivity === 1;
+  if (p.startsWith("(?i)") || p.startsWith("(?i-)")) {
+    insensitive = true;
+    p = p.replace(/^\(\?i-?\)/, "");
+  }
+  return { pattern: p, insensitive };
+}
+
+function collectRegexMatches(text: string, pattern: string, caseSensitivity: number): RegexMatch[] {
+  const parsed = regexCaseInsensitive(pattern, caseSensitivity);
+  const re = regexFor(parsed.pattern, parsed.insensitive, true);
+  const matches: RegexMatch[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    matches.push({
+      index: m.index,
+      text: m[0],
+      groups: Array.from(m.slice(1)),
+      namedGroups: m.groups,
+    });
+    if (m[0] === "") re.lastIndex++;
+  }
+  return matches;
+}
+
+function expandRegexReplacement(template: string, match: RegexMatch): string {
+  return template.replace(/\$(\$|\d+|<([^>]+)>)/g, (token, ref: string, named: string | undefined) => {
+    if (ref === "$") return "$";
+    if (named !== undefined) return match.namedGroups?.[named] ?? "";
+    const index = Number(ref);
+    if (index === 0) return match.text;
+    return match.groups[index - 1] ?? "";
+  });
+}
+
+function replaceRegexMatches(text: string, matches: RegexMatch[], occurrence: number, replacement: string): string {
+  let selected: RegexMatch[];
+  if (occurrence === 0) selected = matches;
+  else if (occurrence > 0) selected = matches[occurrence - 1] ? [matches[occurrence - 1]!] : [];
+  else {
+    const index = matches.length + occurrence;
+    selected = index >= 0 && index < matches.length ? [matches[index]!] : [];
+  }
+  let out = "";
+  let cursor = 0;
+  for (const match of selected) {
+    out += text.slice(cursor, match.index);
+    out += expandRegexReplacement(replacement, match);
+    cursor = match.index + match.text.length;
+  }
+  return out + text.slice(cursor);
 }
 
 function requireNumber(
@@ -369,25 +431,12 @@ export function registerMissingFunctions(add: (f: ExcelFunction) => void, reg: F
     fn("REGEXTEST", "none", (args) => {
       const text = excelCoerceString(args[0] ?? BLANK);
       const pattern = excelCoerceString(args[1] ?? BLANK);
-      const returnMode = requireNumber(args[2], 0);
-      if (text.kind !== "string" || pattern.kind !== "string" || !returnMode.ok) return err(ExcelErrorCode.Value);
-      let caseInsensitive = false;
-      let p = pattern.value;
-      if (p.startsWith("(?i)") || p.startsWith("(?i-)")) {
-        caseInsensitive = true;
-        p = p.replace(/^\(\?i-?\)/, "");
-      }
-      if (returnMode.value === 0) {
-        try {
-          return bool(regexFor(p, caseInsensitive).test(text.value));
-        } catch {
-          return err(ExcelErrorCode.Value);
-        }
-      }
-      // return_mode 1: first match index
+      const caseSensitivity = requireNumber(args[2], 0);
+      if (text.kind !== "string" || pattern.kind !== "string" || !caseSensitivity.ok) return err(ExcelErrorCode.Value);
+      if (caseSensitivity.value !== 0 && caseSensitivity.value !== 1) return err(ExcelErrorCode.Value);
       try {
-        const m = text.value.match(regexFor(p, caseInsensitive));
-        return num(m && m.index !== undefined ? m.index + 1 : -1);
+        const parsed = regexCaseInsensitive(pattern.value, caseSensitivity.value);
+        return bool(regexFor(parsed.pattern, parsed.insensitive).test(text.value));
       } catch {
         return err(ExcelErrorCode.Value);
       }
@@ -398,23 +447,29 @@ export function registerMissingFunctions(add: (f: ExcelFunction) => void, reg: F
     fn("REGEXEXTRACT", "none", (args) => {
       const text = excelCoerceString(args[0] ?? BLANK);
       const pattern = excelCoerceString(args[1] ?? BLANK);
-      const groupNum = requireNumber(args[2], 1);
-      const matchMode = requireNumber(args[3], 0);
-      if (text.kind !== "string" || pattern.kind !== "string" || !groupNum.ok || !matchMode.ok) {
+      const returnMode = requireNumber(args[2], 0);
+      const caseSensitivity = requireNumber(args[3], 0);
+      if (text.kind !== "string" || pattern.kind !== "string" || !returnMode.ok || !caseSensitivity.ok) {
         return err(ExcelErrorCode.Value);
       }
-      let caseInsensitive = false;
-      let p = pattern.value;
-      if (p.startsWith("(?i)") || p.startsWith("(?i-)")) {
-        caseInsensitive = true;
-        p = p.replace(/^\(\?i-?\)/, "");
+      if (![0, 1, 2].includes(returnMode.value) || ![0, 1].includes(caseSensitivity.value)) {
+        return err(ExcelErrorCode.Value);
       }
       try {
-        const re = regexFor(p, caseInsensitive);
-        const m = text.value.match(re);
-        if (!m) return err(ExcelErrorCode.NA);
-        const group = groupNum.value === 0 ? m[0] : m[groupNum.value];
-        return group === undefined ? err(ExcelErrorCode.NA) : str(group);
+        const matches = collectRegexMatches(text.value, pattern.value, caseSensitivity.value);
+        if (matches.length === 0) return err(ExcelErrorCode.NA);
+        if (returnMode.value === 0) return str(matches[0]!.text);
+        if (returnMode.value === 1) {
+          return {
+            kind: "array",
+            width: matches.length,
+            height: 1,
+            values: matches.map((match) => str(match.text)),
+          };
+        }
+        const groups = matches[0]!.groups.map((group) => str(group ?? ""));
+        if (groups.length === 0) return err(ExcelErrorCode.NA);
+        return { kind: "array", width: groups.length, height: 1, values: groups };
       } catch {
         return err(ExcelErrorCode.Value);
       }
@@ -427,25 +482,14 @@ export function registerMissingFunctions(add: (f: ExcelFunction) => void, reg: F
       const pattern = excelCoerceString(args[1] ?? BLANK);
       const replacement = excelCoerceString(args[2] ?? BLANK);
       const occurrence = requireNumber(args[3], 0);
-      const matchMode = requireNumber(args[4], 0);
-      if (text.kind !== "string" || pattern.kind !== "string" || replacement.kind !== "string" || !occurrence.ok || !matchMode.ok) {
+      const caseSensitivity = requireNumber(args[4], 0);
+      if (text.kind !== "string" || pattern.kind !== "string" || replacement.kind !== "string" || !occurrence.ok || !caseSensitivity.ok) {
         return err(ExcelErrorCode.Value);
       }
-      let caseInsensitive = false;
-      let p = pattern.value;
-      if (p.startsWith("(?i)") || p.startsWith("(?i-)")) {
-        caseInsensitive = true;
-        p = p.replace(/^\(\?i-?\)/, "");
-      }
+      if (![0, 1].includes(caseSensitivity.value)) return err(ExcelErrorCode.Value);
       try {
-        const re = regexFor(p, caseInsensitive);
-        if (occurrence.value === 0) return str(text.value.replace(re, replacement.value));
-        let count = 0;
-        const result = text.value.replace(re, (match) => {
-          count++;
-          return count === occurrence.value ? replacement.value : match;
-        });
-        return str(result);
+        const matches = collectRegexMatches(text.value, pattern.value, caseSensitivity.value);
+        return str(replaceRegexMatches(text.value, matches, Math.trunc(occurrence.value), replacement.value));
       } catch {
         return err(ExcelErrorCode.Value);
       }
@@ -534,11 +578,12 @@ export function registerMissingFunctions(add: (f: ExcelFunction) => void, reg: F
       const arr = args[0];
       const rowsArg = requireNumber(args[1], 0);
       const colsArg = requireNumber(args[2], 0);
-      const pad = args[3] ?? BLANK;
+      const pad = args[3] ?? err(ExcelErrorCode.NA);
       if (!arr || arr.kind !== "array" || !rowsArg.ok || !colsArg.ok) return err(ExcelErrorCode.Value);
       const rows = toArray2D(arr);
-      const height = Math.max(0, rowsArg.value);
-      const width = Math.max(0, colsArg.value);
+      const height = args[1] === undefined ? arr.height : Math.max(0, rowsArg.value);
+      const width = args[2] === undefined ? arr.width : Math.max(0, colsArg.value);
+      if (height < arr.height || width < arr.width) return err(ExcelErrorCode.Value);
       const out: ExcelValue[][] = [];
       for (let r = 0; r < height; r++) {
         const row: ExcelValue[] = [];
