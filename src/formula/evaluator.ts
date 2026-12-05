@@ -665,7 +665,7 @@ export class FormulaEvaluator {
   }
 
   private evalLambda(args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
-    if (args.length === 0) return err(ExcelErrorCode.Value);
+    if (args.length === 0 || args.length - 1 > 253) return err(ExcelErrorCode.Value);
     const params: string[] = [];
     const optionalParams: string[] = [];
     for (let i = 0; i < args.length - 1; i++) {
@@ -702,9 +702,13 @@ export class FormulaEvaluator {
 
   private callLambda(lambda: LambdaValue, args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
     const values: ExcelValue[] = [];
-    for (let i = 0; i < lambda.params.length; i++) {
-      const a = args[i];
-      if (a === undefined || a.kind === "missing") values.push(omitted());
+    // Evaluate exactly the arguments present at the call site. Trailing empty
+    // arguments (the second comma in (1,)) count as supplied-but-omitted,
+    // while a short argument list is arity-checked against required LAMBDA
+    // parameters by callLambdaValues.
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (a.kind === "missing") values.push(omitted());
       else values.push(this.evaluate(a, ctx));
     }
     return this.callLambdaValues(lambda, values, ctx);

@@ -72,6 +72,24 @@ describe("LAMBDA invocation", () => {
   it("still invokes LET-bound lambdas by name", () => {
     expect(evalFormula("=LET(f,LAMBDA(x,x*3),f(4))")).toEqual(num(12));
   });
+
+  it("rejects missing required parameters and extra call arguments", () => {
+    for (const formula of [
+      "=LAMBDA(x,ISOMITTED(x))()",
+      "=LAMBDA(x,y,x+y)(1)",
+      "=LAMBDA(x,x+1)(1,2)",
+    ]) {
+      const value = evalFormula(formula);
+      expect(value).toMatchObject({ kind: "error", code: "#VALUE!" });
+    }
+  });
+
+  it("treats explicit empty argument positions as supplied-but-omitted", () => {
+    expect(evalFormula('=LAMBDA(x,y,IF(ISOMITTED(y),"missing",x+y))(1,)')).toEqual({
+      kind: "string",
+      value: "missing",
+    });
+  });
 });
 
 describe("legacy distribution aliases are cumulative", () => {
