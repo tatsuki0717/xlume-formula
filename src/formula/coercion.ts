@@ -115,30 +115,48 @@ export function excelConcat(a: ExcelValue, b: ExcelValue): ExcelValue {
 }
 
 export function excelCompare(a: ExcelValue, b: ExcelValue, op: string): ExcelValue {
-  // Excel comparison: numbers vs strings etc. — simplified
   if (a.kind === "error") return a;
   if (b.kind === "error") return b;
+  if (a.kind === "array") return excelCompare(a.values[0] ?? BLANK, b, op);
+  if (b.kind === "array") return excelCompare(a, b.values[0] ?? BLANK, op);
 
-  let cmp = 0;
-  if (a.kind === "number" && b.kind === "number") cmp = a.value < b.value ? -1 : a.value > b.value ? 1 : 0;
-  else if (a.kind === "string" && b.kind === "string") {
+  // Empty cells adapt to the type they are compared with: blank = 0,
+  // blank = "", and blank = FALSE are all true in worksheet comparisons.
+  if (isBlankLike(a) && !isBlankLike(b)) {
+    if (b.kind === "number") a = num(0);
+    else if (b.kind === "string") a = str("");
+    else if (b.kind === "boolean") a = bool(false);
+  } else if (isBlankLike(b) && !isBlankLike(a)) {
+    if (a.kind === "number") b = num(0);
+    else if (a.kind === "string") b = str("");
+    else if (a.kind === "boolean") b = bool(false);
+  }
+
+  let cmp: number;
+  if (a.kind === "number" && b.kind === "number") {
+    cmp = a.value < b.value ? -1 : a.value > b.value ? 1 : 0;
+  } else if (a.kind === "string" && b.kind === "string") {
     const x = a.value.toUpperCase();
     const y = b.value.toUpperCase();
     cmp = x < y ? -1 : x > y ? 1 : 0;
-  } else if (a.kind === "boolean" && b.kind === "boolean") cmp = a.value === b.value ? 0 : a.value ? 1 : -1;
-  else if (a.kind === "blank" && b.kind === "blank") cmp = 0;
-  else {
-    // Mixed: coerce to number when possible
-    const x = excelCoerceNumber(a);
-    const y = excelCoerceNumber(b);
-    if (x.kind === "number" && y.kind === "number") cmp = x.value < y.value ? -1 : x.value > y.value ? 1 : 0;
-    else {
-      const xs = excelCoerceString(a);
-      const ys = excelCoerceString(b);
-      if (xs.kind === "string" && ys.kind === "string") {
-        cmp = xs.value.toUpperCase() < ys.value.toUpperCase() ? -1 : xs.value.toUpperCase() > ys.value.toUpperCase() ? 1 : 0;
-      }
-    }
+  } else if (a.kind === "boolean" && b.kind === "boolean") {
+    cmp = a.value === b.value ? 0 : a.value ? 1 : -1;
+  } else if (isBlankLike(a) && isBlankLike(b)) {
+    cmp = 0;
+  } else {
+    // Unlike arithmetic, worksheet comparisons do not coerce numbers, text
+    // and logicals into one another. Excel orders the types as
+    // number < text < logical (with FALSE < TRUE).
+    const rank = (value: ExcelValue): number => {
+      if (value.kind === "number") return 0;
+      if (value.kind === "string") return 1;
+      if (value.kind === "boolean") return 2;
+      return -1;
+    };
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra < 0 || rb < 0) return err(ExcelErrorCode.Value);
+    cmp = ra < rb ? -1 : ra > rb ? 1 : 0;
   }
 
   switch (op) {

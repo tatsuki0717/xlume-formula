@@ -27,6 +27,7 @@ import { registerMath2Functions } from "./builtins-math2.js";
 import { formatTextWithExcelFormat, formatWithExcelFormat } from "./text-format.js";
 import { serialFromDateParts1900, serialToDateParts1900, utcDateToSerial1900 } from "../model/date-serial.js";
 import { registerGoogleSheetsFunctions } from "./builtins-google-sheets.js";
+import { matchesCriteria } from "./criteria.js";
 
 function fn(
   name: string,
@@ -34,38 +35,6 @@ function fn(
   evaluate: ExcelFunction["evaluate"],
 ): ExcelFunction {
   return { name, volatility, evaluate };
-}
-
-/**
- * COUNTIF / SUMIF criteria matching.
- * Supports: numbers, strings, ">5", "<=10", "<>abc", "*wild*", "?".
- */
-function matchesCriteria(cell: ExcelValue, criteria: ExcelValue): boolean {
-  if (criteria.kind === "number") {
-    return cell.kind === "number" && cell.value === criteria.value;
-  }
-  if (criteria.kind === "boolean") {
-    return cell.kind === "boolean" && cell.value === criteria.value;
-  }
-  if (criteria.kind !== "string") return false;
-  const s = criteria.value;
-  const opMatch = /^([<>]=?|<>|=)(.*)$/.exec(s);
-  if (opMatch) {
-    const op = opMatch[1]!;
-    const raw = opMatch[2]!;
-    const target = /^-?\d+(\.\d+)?$/.test(raw) ? num(Number(raw)) : str(raw);
-    const cmp = excelCompare(cell, target, op as "=" | "<>" | "<" | ">" | "<=" | ">=");
-    return cmp.kind === "boolean" && cmp.value;
-  }
-  // Wildcard
-  if (s.includes("*") || s.includes("?")) {
-    const cellStr = cell.kind === "string" ? cell.value : cell.kind === "number" ? String(cell.value) : "";
-    const pattern = "^" + s.replace(/\*/g, ".*").replace(/\?/g, ".") + "$";
-    return new RegExp(pattern, "i").test(cellStr);
-  }
-  // Exact (case-insensitive)
-  const cellStr = cell.kind === "string" ? cell.value : cell.kind === "number" ? String(cell.value) : "";
-  return cellStr.toLowerCase() === s.toLowerCase();
 }
 
 export function createBuiltinFunctions(): FunctionRegistry {

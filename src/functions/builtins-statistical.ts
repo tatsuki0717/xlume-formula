@@ -14,6 +14,7 @@ import {
 import { excelCoerceNumber, excelCoerceString } from "../formula/coercion.js";
 import { flattenArgs } from "../formula/evaluator.js";
 import type { ExcelFunction } from "../formula/functions-types.js";
+import { matchesCriteria } from "./criteria.js";
 
 function fn(
   name: string,
@@ -113,51 +114,6 @@ function optInteger(arg: ExcelValue | undefined, defaultValue: number): { ok: tr
   const n = optNumber(arg, defaultValue);
   if (!n.ok) return n;
   return { ok: true, value: Math.trunc(n.value) };
-}
-
-function matchesCriteria(cell: ExcelValue, criteria: ExcelValue): boolean {
-  if (criteria.kind === "number") return cell.kind === "number" && cell.value === criteria.value;
-  if (criteria.kind === "boolean") return cell.kind === "boolean" && cell.value === criteria.value;
-  if (criteria.kind !== "string") return false;
-  const s = criteria.value;
-  const opMatch = /^([<>]=?|<>|=)(.*)$/.exec(s);
-  if (opMatch) {
-    const op = opMatch[1]!;
-    const raw = opMatch[2]!;
-    const target = /^-?\d+(\.\d+)?$/.test(raw) ? num(Number(raw)) : str(raw);
-    return compare(cell, target, op as "=" | "<>" | "<" | ">" | "<=" | ">=");
-  }
-  if (s.includes("*") || s.includes("?")) {
-    const cellStr = cell.kind === "string" ? cell.value : cell.kind === "number" ? String(cell.value) : "";
-    const pattern = "^" + s.replace(/\*/g, ".*").replace(/\?/g, ".") + "$";
-    return new RegExp(pattern, "i").test(cellStr);
-  }
-  const cellStr = cell.kind === "string" ? cell.value : cell.kind === "number" ? String(cell.value) : "";
-  return cellStr.toLowerCase() === s.toLowerCase();
-}
-
-function compare(a: ExcelValue, b: ExcelValue, op: "=" | "<>" | "<" | ">" | "<=" | ">="): boolean {
-  if (a.kind === "error" || b.kind === "error") return false;
-  let cmp = 0;
-  const na = excelCoerceNumber(a);
-  const nb = excelCoerceNumber(b);
-  if (na.kind === "number" && nb.kind === "number") {
-    cmp = na.value < nb.value ? -1 : na.value > nb.value ? 1 : 0;
-  } else {
-    const s1 = excelCoerceString(a);
-    const s2 = excelCoerceString(b);
-    const sa = s1.kind === "string" ? s1.value : "";
-    const sb = s2.kind === "string" ? s2.value : "";
-    cmp = sa.toUpperCase() < sb.toUpperCase() ? -1 : sa.toUpperCase() > sb.toUpperCase() ? 1 : 0;
-  }
-  switch (op) {
-    case "=": return cmp === 0;
-    case "<>": return cmp !== 0;
-    case "<": return cmp < 0;
-    case ">": return cmp > 0;
-    case "<=": return cmp <= 0;
-    case ">=": return cmp >= 0;
-  }
 }
 
 function mean(values: number[]): number {
