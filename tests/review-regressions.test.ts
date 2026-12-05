@@ -61,6 +61,20 @@ describe("review regression fixes", () => {
     expect(wb.getValue(sheet, 0, 3)).toEqual(num(6));
   });
 
+
+  it("evaluates unqualified LAMBDA references in the caller sheet", () => {
+    const wb = new Workbook();
+    const one = wb.addSheet("One");
+    const two = wb.addSheet("Two");
+    wb.setFormula(one, 0, 0, "=LAMBDA(x,OFFSET(A1,0,0)+x)");
+    wb.setValue(two, 0, 0, num(10));
+    wb.setFormula(two, 0, 1, "=One!A1(2)");
+    expect(wb.getValue(one, 0, 0).kind).toBe("lambda");
+    expect(wb.getValue(two, 0, 1)).toEqual(num(12));
+    wb.setValue(two, 0, 0, num(11));
+    expect(wb.getValue(two, 0, 1)).toEqual(num(13));
+  });
+
   it("detects a direct circular reference through OFFSET", () => {
     const wb = new Workbook();
     const sheet = wb.addSheet();

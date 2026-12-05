@@ -419,6 +419,11 @@ export class Workbook {
         } else if (upper === "INDIRECT") {
           this.addIndirectDeps(node, sheetId, deps, flags);
           for (const arg of node.args) this.collectDeps(arg, sheetId, row, col, deps, flags);
+        } else if (upper === "LAMBDA") {
+          // A LAMBDA body is not executed where it is defined. Unqualified
+          // references are interpreted at the call site, so collecting them
+          // against the definition sheet creates false circular references.
+          for (const arg of node.args.slice(0, -1)) this.collectDeps(arg, sheetId, row, col, deps, flags);
         } else {
           for (const arg of node.args) this.collectDeps(arg, sheetId, row, col, deps, flags);
         }

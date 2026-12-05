@@ -928,8 +928,10 @@ export function registerMissingFunctions(add: (f: ExcelFunction) => void, reg: F
   ];
   for (const name of evaluatorFunctions) {
     // CELL can report formatting/workbook state that is not represented in
-    // the dependency graph, so Excel treats it as volatile.
-    add(fn(name, name === "CELL" ? "volatile" : "none", () => err(ExcelErrorCode.NA)));
+    // the dependency graph, so Excel treats it as volatile. LAMBDA bodies are
+    // evaluated at their call sites, whose precedents are likewise dynamic.
+    const volatile = name === "CELL" || name === "LAMBDA";
+    add(fn(name, volatile ? "volatile" : "none", () => err(ExcelErrorCode.NA)));
   }
 
   const stubNames: string[] = [
