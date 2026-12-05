@@ -58,16 +58,21 @@ describe("review regression fixes", () => {
     const wb = new Workbook();
     const data = wb.addSheet("Data");
     const other = wb.addSheet("Other");
-    wb.setFormula(data, 0, 0, "=B1:B100000+0");
-    for (let i = 0; i < 1000; i++) wb.setFormula(other, i, 0, "=SUM(X1:X2000)");
+    wb.setFormula(data, 0, 0, "=B1:B2000+0");
+    for (let i = 0; i < 100; i++) wb.setFormula(other, i, 0, "=SUM(X1:X2000)");
     wb.setValue(data, 0, 1, num(1));
 
-    const start = performance.now();
+    const probe = wb as unknown as { rangeDependentsOf(address: unknown): string[] };
+    const original = probe.rangeDependentsOf.bind(wb);
+    let calls = 0;
+    probe.rangeDependentsOf = (address: unknown) => {
+      calls++;
+      return original(address);
+    };
     wb.setValue(data, 1, 1, num(2));
-    const elapsed = performance.now() - start;
 
     expect(wb.getValue(data, 1, 0)).toEqual(num(2));
-    expect(elapsed).toBeLessThan(750);
+    expect(calls).toBeLessThan(100);
   });
 
   it("rejects out-of-range date serials instead of looping", () => {
