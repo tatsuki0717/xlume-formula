@@ -24,15 +24,28 @@ describe("review regression fixes", () => {
   it("tracks constant INDIRECT chains in calculation order", () => {
     const wb = new Workbook();
     const sheet = wb.addSheet();
-    wb.setFormula(sheet, 0, 1, '=INDIRECT("A1")');
-    wb.setFormula(sheet, 0, 2, '=INDIRECT("B1")');
     wb.setFormula(sheet, 0, 3, "=C1*2");
+    wb.setFormula(sheet, 0, 2, '=INDIRECT("B1")');
+    wb.setFormula(sheet, 0, 1, '=INDIRECT("A1")');
     wb.setValue(sheet, 0, 0, num(2));
     expect(wb.getValue(sheet, 0, 2)).toEqual(num(2));
     expect(wb.getValue(sheet, 0, 3)).toEqual(num(4));
     wb.setValue(sheet, 0, 0, num(3));
     expect(wb.getValue(sheet, 0, 2)).toEqual(num(3));
     expect(wb.getValue(sheet, 0, 3)).toEqual(num(6));
+  });
+
+
+  it("does not treat inactive or R1C1 INDIRECT text as a circular dependency", () => {
+    const inactive = new Workbook();
+    const inactiveSheet = inactive.addSheet();
+    inactive.setFormula(inactiveSheet, 0, 0, '=IF(FALSE,INDIRECT("A1"),42)');
+    expect(inactive.getValue(inactiveSheet, 0, 0)).toEqual(num(42));
+
+    const r1c1 = new Workbook();
+    const r1c1Sheet = r1c1.addSheet();
+    r1c1.setFormula(r1c1Sheet, 0, 0, '=IFERROR(INDIRECT("A1",0),42)');
+    expect(r1c1.getValue(r1c1Sheet, 0, 0)).toEqual(num(42));
   });
 
   it("does not treat an OFFSET anchor covered by the spill as a value dependency", () => {

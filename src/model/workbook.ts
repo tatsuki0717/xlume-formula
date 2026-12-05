@@ -7,7 +7,7 @@
  * recalc pass when their shape changes.
  */
 import { parseFormula, type FormulaNode } from "../formula/ast.js";
-import { parseA1, parseA1Range } from "./address.js";
+import { parseA1 } from "./address.js";
 import { FormulaEvaluator } from "../formula/evaluator.js";
 import type { EvaluationContext } from "../formula/functions-types.js";
 import { createBuiltinFunctions } from "../functions/builtins.js";
@@ -104,6 +104,8 @@ export class Workbook {
   private dependents = new Map<string, Set<string>>();
   /** Compact large-range dependencies, keyed by dependent formula cell. */
   private rangeDeps = new Map<string, RangeDependency[]>();
+  /** Order-only dynamic precedents (not circular-reference evidence). */
+  private orderDeps = new Map<string, Set<string>>();
   /** Formula cells that contain volatile functions. */
   private volatileCells = new Set<string>();
   /** Formula cells whose formula references their own cell (self-loop,
@@ -344,7 +346,7 @@ export class Workbook {
       if (visited.has(k)) return;
       if (visiting.has(k)) return; // cycle — skip
       visiting.add(k);
-      for (const dep of this.formulaDeps(k, depCache)) {
+      for (const dep of this.orderingDeps(k, depCache)) {
         if (keys.has(dep)) visit(dep);
       }
       visiting.delete(k);
@@ -352,15 +354,7 @@ export class Workbook {
       result.push(k);
     };
 
-    // Volatile dynamic references read cells that cannot be represented in the
-    // static graph. Calculate ordinary precedents first so those reads see the
-    // current pass rather than a stale value whenever no sharper edge exists.
-    for (const k of keys) {
-      if (!this.volatileCells.has(k)) visit(k);
-    }
-    for (const k of keys) {
-      if (this.volatileCells.has(k)) visit(k);
-    }
+    for (const k of keys) visit(k);
     return result;
   }
 
@@ -417,7 +411,7 @@ export class Workbook {
           this.addOffsetDeps(node, sheetId, deps, flags);
           for (const arg of node.args.slice(1)) this.collectDeps(arg, sheetId, row, col, deps, flags);
         } else if (upper === "INDIRECT") {
-          this.addIndirectDeps(node, sheetId, deps, flags);
+          this.addIndirectOrderDeps(node, sheetId, row, col);
           for (const arg of node.args) this.collectDeps(arg, sheetId, row, col, deps, flags);
         } else if (upper === "LAMBDA") {
           // A LAMBDA body is not executed where it is defined. Unqualified
@@ -485,36 +479,38 @@ export class Workbook {
     return this.constantNumber(node);
   }
 
-  private addIndirectDeps(
+  private addIndirectOrderDeps(
     node: Extract<FormulaNode, { kind: "function" }>,
     sheetId: number,
-    deps: Set<string>,
-    flags: DependencyFlags,
+    row: number,
+    col: number,
   ): void {
     const textNode = node.args[0];
     if (!textNode || textNode.kind !== "literal" || typeof textNode.value !== "string") return;
     const styleNode = node.args[1];
-    if (styleNode && styleNode.kind === "literal" && styleNode.value === false) return;
+    if (
+      styleNode?.kind === "literal" &&
+      (styleNode.value === false || styleNode.value === 0)
+    ) return;
     let text = textNode.value.trim();
     let sheet = sheetId;
     const bang = text.lastIndexOf("!");
     if (bang >= 0) {
-      const sheetName = text.slice(0, bang).replace(/^'|'$/g, "").replace(/''/g, "'");
-      const resolved = this.sheetId(sheetName);
+      const resolved = this.sheetId(text.slice(0, bang).replace(/^'|'$/g, "").replace(/''/g, "'"));
       if (resolved === undefined) return;
       sheet = resolved;
       text = text.slice(bang + 1);
     }
+    if (text.includes(":")) return;
     try {
-      if (text.includes(":")) {
-        const range = parseA1Range(text);
-        this.addRectDep({ sheetId: sheet, ...range }, deps, flags);
-      } else {
-        const address = parseA1(text);
-        deps.add(this.globalKey(sheet, address.row, address.column));
-      }
+      const address = parseA1(text);
+      const from = this.globalKey(sheetId, row, col);
+      const to = this.globalKey(sheet, address.row, address.column);
+      let set = this.orderDeps.get(from);
+      if (!set) this.orderDeps.set(from, set = new Set());
+      set.add(to);
     } catch {
-      // Dynamic or invalid INDIRECT text has no statically known precedent.
+      // No statically known ordering hint.
     }
   }
 
@@ -671,6 +667,12 @@ export class Workbook {
     return out;
   }
 
+  private orderingDeps(key: string, cache?: Map<string, Set<string>>): Set<string> {
+    const out = new Set(this.formulaDeps(key, cache));
+    for (const dep of this.orderDeps.get(key) ?? []) out.add(this.spills.get(dep) ?? dep);
+    return out;
+  }
+
   private formulaDeps(key: string, cache?: Map<string, Set<string>>): Set<string> {
     const cached = cache?.get(key);
     if (cached) return cached;
@@ -722,6 +724,7 @@ export class Workbook {
     this.volatileCells.delete(key);
     this.selfRefs.delete(key);
     this.rangeDeps.delete(key);
+    this.orderDeps.delete(key);
   }
 
   private ensureCell(sheetId: number, row: number, col: number): Cell {
