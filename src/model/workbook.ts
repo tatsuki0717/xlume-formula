@@ -309,10 +309,22 @@ export class Workbook {
         if (!expanded.has(dep)) stack.push(dep);
       }
       // References to spilled cells are stored at their physical coordinates,
-      // but their values are owned by the spill origin. Treat the spill cells
-      // as propagation nodes whenever the origin recalculates.
-      for (const spillKey of this.spillTargets.get(k) ?? []) {
-        if (!expanded.has(spillKey)) stack.push(spillKey);
+      // but their values are owned by the spill origin. Fan out directly to
+      // formulas that reference those coordinates instead of making every
+      // spill cell a graph node and rescanning all compact range dependencies
+      // for each one.
+      const spillRegion = this.spillRegions.get(k);
+      if (spillRegion) {
+        for (const [formulaKey, ranges] of this.rangeDeps) {
+          if (ranges.some((range) => this.rangesIntersect(range, spillRegion)) && !expanded.has(formulaKey)) {
+            stack.push(formulaKey);
+          }
+        }
+        for (const spillKey of this.spillTargets.get(k) ?? []) {
+          for (const dep of this.dependents.get(spillKey) ?? []) {
+            if (!expanded.has(dep)) stack.push(dep);
+          }
+        }
       }
       const address = this.parseGlobalKey(k);
       for (const dep of this.rangeDependentsOf(address)) {

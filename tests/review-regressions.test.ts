@@ -53,6 +53,23 @@ describe("review regression fixes", () => {
     expect(ranged.getValue(rangedSheet, 0, 3)).toEqual(num(25));
   });
 
+
+  it("does not rescan every compact range dependency for each spilled cell", () => {
+    const wb = new Workbook();
+    const data = wb.addSheet("Data");
+    const other = wb.addSheet("Other");
+    wb.setFormula(data, 0, 0, "=B1:B100000+0");
+    for (let i = 0; i < 1000; i++) wb.setFormula(other, i, 0, "=SUM(X1:X2000)");
+    wb.setValue(data, 0, 1, num(1));
+
+    const start = performance.now();
+    wb.setValue(data, 1, 1, num(2));
+    const elapsed = performance.now() - start;
+
+    expect(wb.getValue(data, 1, 0)).toEqual(num(2));
+    expect(elapsed).toBeLessThan(750);
+  });
+
   it("rejects out-of-range date serials instead of looping", () => {
     const engine = new XlumeFormulaEngine();
     expect(engine.evaluate("=YEAR(1E20)")).toEqual(err(ExcelErrorCode.Num));
