@@ -548,11 +548,12 @@ export function registerFinancial2Functions(add: (f: ExcelFunction) => void): vo
       return err(ExcelErrorCode.Value);
     }
     if (rate.value <= 0 || par.value <= 0) return err(ExcelErrorCode.Num);
-    if (![1, 2, 4].includes(frequency.value)) return err(ExcelErrorCode.Num);
-    if (basis.value < 0 || basis.value > 4) return err(ExcelErrorCode.Num);
-    if (settlement.date.getTime() <= issue.date.getTime()) return err(ExcelErrorCode.Num);
+    // Excel truncates frequency and basis before validating them.
     const b = Math.trunc(basis.value);
     const freq = Math.trunc(frequency.value);
+    if (![1, 2, 4].includes(freq)) return err(ExcelErrorCode.Num);
+    if (b < 0 || b > 4) return err(ExcelErrorCode.Num);
+    if (settlement.date.getTime() <= issue.date.getTime()) return err(ExcelErrorCode.Num);
     // ACCRINT accrues in quasi-coupon units: par * rate / frequency times
     // the number of elapsed coupon periods. calc_method only applies after
     // the first interest date.
