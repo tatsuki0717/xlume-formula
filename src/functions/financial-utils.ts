@@ -12,10 +12,14 @@ export function dateFromSerial(value: ExcelValue | undefined): DateOrError {
   if (!value) return { ok: true, date: serialToUtcDate({ serial: 0, dateSystem: "1900" }) };
   const n = excelCoerceNumber(value);
   if (n.kind !== "number") return { ok: false, error: n };
-  if (!Number.isFinite(n.value) || n.value < 0 || n.value > MAX_EXCEL_1900_SERIAL) {
+  // Excel financial functions truncate date serials to whole days. Keeping a
+  // fractional time here would make elapsed-day counts disagree with coupon
+  // boundaries, which are calendar dates.
+  const serial = Math.floor(n.value);
+  if (!Number.isFinite(serial) || serial < 0 || serial > MAX_EXCEL_1900_SERIAL) {
     return { ok: false, error: err(ExcelErrorCode.Value) };
   }
-  const date = serialToUtcDate({ serial: n.value, dateSystem: "1900" });
+  const date = serialToUtcDate({ serial, dateSystem: "1900" });
   if (!Number.isFinite(date.getTime())) return { ok: false, error: err(ExcelErrorCode.Value) };
   return { ok: true, date };
 }

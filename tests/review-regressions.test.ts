@@ -65,5 +65,9 @@ describe("review regression fixes", () => {
     const value = engine.evaluate("=ACCRINT(DATE(2023,1,1),DATE(2023,8,30),DATE(2024,8,30),0.1,1000,2,1,FALSE)");
     expect(value.kind).toBe("number");
     if (value.kind === "number") expect(value.value).toBeCloseTo(100, 9);
+
+    const fractional = engine.evaluate("=ACCRINT(DATE(2023,1,1),DATE(2023,8,30)+0.75,DATE(2024,8,30),0.1,1000,2,1,FALSE)");
+    expect(fractional.kind).toBe("number");
+    if (fractional.kind === "number") expect(fractional.value).toBeCloseTo(100, 9);
   });
 });
