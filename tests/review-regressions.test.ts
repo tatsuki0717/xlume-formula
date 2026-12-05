@@ -1,0 +1,47 @@
+import { describe, expect, it } from "vitest";
+import { XlumeFormulaEngine } from "../src/index.js";
+import { Workbook } from "../src/model/workbook.js";
+import { err, ExcelErrorCode, num } from "../src/model/value.js";
+
+describe("review regression fixes", () => {
+  it("chooses the nearest text value in XLOOKUP approximate modes", () => {
+    const engine = new XlumeFormulaEngine();
+    expect(engine.evaluate('=XLOOKUP("d",{"a","c","e"},{10,30,50},,-1)')).toEqual(num(30));
+    expect(engine.evaluate('=XLOOKUP("d",{"a","c","e"},{10,30,50},,1)')).toEqual(num(50));
+  });
+
+  it("recalculates INDIRECT after its dynamic target changes", () => {
+    const wb = new Workbook();
+    const sheet = wb.addSheet();
+    wb.setValue(sheet, 0, 0, num(8));
+    wb.setFormula(sheet, 0, 1, '=INDIRECT("A1")');
+    expect(wb.getValue(sheet, 0, 1)).toEqual(num(8));
+    wb.setValue(sheet, 0, 0, num(9));
+    expect(wb.getValue(sheet, 0, 1)).toEqual(num(9));
+  });
+
+  it("propagates same-shape spill updates to references to spilled cells", () => {
+    const wb = new Workbook();
+    const sheet = wb.addSheet();
+    wb.setFormula(sheet, 0, 2, "=A1:A2+10");
+    wb.setFormula(sheet, 0, 3, "=C2");
+    expect(wb.getValue(sheet, 0, 3)).toEqual(num(10));
+    wb.setValue(sheet, 1, 0, num(15));
+    expect(wb.getValue(sheet, 1, 2)).toEqual(num(25));
+    expect(wb.getValue(sheet, 0, 3)).toEqual(num(25));
+  });
+
+  it("rejects out-of-range date serials instead of looping", () => {
+    const engine = new XlumeFormulaEngine();
+    expect(engine.evaluate("=YEAR(1E20)")).toEqual(err(ExcelErrorCode.Num));
+    expect(engine.evaluate("=MONTH(2958466)")).toEqual(err(ExcelErrorCode.Num));
+    expect(engine.evaluate("=ACCRINT(DATE(2024,1,1),1700000000,DATE(2024,3,1),0.05,1000,2)")).toEqual(err(ExcelErrorCode.Value));
+  });
+
+  it("does not drift coupon dates after clamping through a short month", () => {
+    const engine = new XlumeFormulaEngine();
+    const value = engine.evaluate("=ACCRINT(DATE(2023,1,1),DATE(2023,8,30),DATE(2024,8,30),0.1,1000,2,1,FALSE)");
+    expect(value.kind).toBe("number");
+    if (value.kind === "number") expect(value.value).toBeCloseTo(100, 9);
+  });
+});

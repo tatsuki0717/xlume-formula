@@ -13,6 +13,9 @@ export interface ExcelDateParts {
   day: number;
 }
 
+/** Excel's maximum worksheet date serial: 9999-12-31. */
+export const MAX_EXCEL_1900_SERIAL = 2958465;
+
 const DAYS_BEFORE_MONTH = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
 
 function floorDiv(n: number, d: number): number {
@@ -81,12 +84,13 @@ export function serialFromDateParts1900(year: number, month: number, day: number
   const normalizedMonth = mod(monthIndex, 12) + 1;
   if (normalizedYear < 0 || normalizedYear >= 10000) return null;
 
-  return firstSerialOfMonth(normalizedYear, normalizedMonth) + (d - 1);
+  const serial = firstSerialOfMonth(normalizedYear, normalizedMonth) + (d - 1);
+  return serial >= 0 && serial <= MAX_EXCEL_1900_SERIAL ? serial : null;
 }
 
 /** Converts an Excel 1900 serial to year/month/day in Excel's fictional calendar. */
 export function serialToDateParts1900(serial: number): ExcelDateParts | null {
-  if (!Number.isFinite(serial)) return null;
+  if (!Number.isFinite(serial) || serial < 0 || serial > MAX_EXCEL_1900_SERIAL) return null;
   let s = Math.floor(serial);
   let year = 1900 + Math.floor((s - 1) / 365.2425);
 

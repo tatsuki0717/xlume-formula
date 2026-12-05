@@ -73,23 +73,34 @@ function addCouponMonths(date: Date, months: number, endOfMonth: boolean): Date 
   return new Date(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth() + 1, 0));
 }
 
+function couponDate(anchor: Date, periods: number, stepMonths: number, endOfMonth: boolean): Date {
+  // Always calculate from the anchor. Iterating from a clamped short month
+  // would permanently drift later coupon dates away from the anchor day.
+  return addCouponMonths(anchor, periods * stepMonths, endOfMonth);
+}
+
 function couponPeriodAround(date: Date, anchor: Date, frequency: number): { previous: Date; next: Date } {
   const step = 12 / frequency;
   const endOfMonth = isMonthEnd(anchor);
-  if (date.getTime() >= anchor.getTime()) {
-    let previous = cloneDate(anchor);
-    while (true) {
-      const next = addCouponMonths(previous, step, endOfMonth);
-      if (date.getTime() < next.getTime()) return { previous, next };
-      previous = next;
+  const monthDiff =
+    (date.getUTCFullYear() - anchor.getUTCFullYear()) * 12 +
+    (date.getUTCMonth() - anchor.getUTCMonth());
+  let periods = Math.floor(monthDiff / step);
+  for (let guard = 0; guard < 1000; guard++) {
+    const previous = couponDate(anchor, periods, step, endOfMonth);
+    const next = couponDate(anchor, periods + 1, step, endOfMonth);
+    if (date.getTime() < previous.getTime()) {
+      periods--;
+      continue;
     }
+    if (date.getTime() >= next.getTime()) {
+      periods++;
+      continue;
+    }
+    return { previous, next };
   }
-  let next = cloneDate(anchor);
-  while (true) {
-    const previous = addCouponMonths(next, -step, endOfMonth);
-    if (date.getTime() >= previous.getTime()) return { previous, next };
-    next = previous;
-  }
+  // A valid Excel date range is far too small to reach this fallback.
+  return { previous: cloneDate(anchor), next: couponDate(anchor, 1, step, endOfMonth) };
 }
 
 function normalCouponDays(previous: Date, next: Date, frequency: number, basis: number): number {

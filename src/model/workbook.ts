@@ -90,6 +90,8 @@ export class Workbook {
 
   // Map from "sheetId:row:col" to "sheetId:row:col" of the formula that spilled here.
   private spills = new Map<string, string>();
+  /** Reverse spill index: origin key -> keys currently occupied by its spill. */
+  private spillTargets = new Map<string, Set<string>>();
   // Named values/ranges. Names stored upper-case.
   private names = new Map<string, ExcelValue | FormulaNode>();
 
@@ -303,6 +305,12 @@ export class Workbook {
       set.add(k);
       for (const dep of this.dependents.get(k) ?? []) {
         if (!expanded.has(dep)) stack.push(dep);
+      }
+      // References to spilled cells are stored at their physical coordinates,
+      // but their values are owned by the spill origin. Treat the spill cells
+      // as propagation nodes whenever the origin recalculates.
+      for (const spillKey of this.spillTargets.get(k) ?? []) {
+        if (!expanded.has(spillKey)) stack.push(spillKey);
       }
       const address = this.parseGlobalKey(k);
       for (const dep of this.rangeDependentsOf(address)) {
@@ -539,7 +547,10 @@ export class Workbook {
   private formulaDeps(key: string, cache?: Map<string, Set<string>>): Set<string> {
     const cached = cache?.get(key);
     if (cached) return cached;
-    const out = new Set<string>(this.deps.get(key) ?? []);
+    const out = new Set<string>();
+    for (const dep of this.deps.get(key) ?? []) {
+      out.add(this.spills.get(dep) ?? dep);
+    }
     const ranges = this.rangeDeps.get(key) ?? [];
     if (ranges.length > 0) {
       for (const formulaKey of this.formulaCells) {
@@ -745,15 +756,12 @@ export class Workbook {
       }
     }
 
-    const oldKeys = new Set<string>();
-    for (const [key, owner] of this.spills.entries()) {
-      if (owner === originKey) oldKeys.add(key);
-    }
-
+    const oldKeys = this.spillTargets.get(originKey) ?? new Set<string>();
     const changed = oldKeys.size !== desired.size || ![...desired].every((k) => oldKeys.has(k));
     if (!changed) return arr;
 
     this.clearSpill(sheetId, row, col);
+    if (desired.size > 0) this.spillTargets.set(originKey, new Set(desired));
     for (const key of desired) this.spills.set(key, originKey);
     this.spillChanged = true;
     return arr;
@@ -770,13 +778,9 @@ export class Workbook {
 
   private clearSpill(sheetId: number, row: number, col: number): void {
     const originKey = this.globalKey(sheetId, row, col);
-    const removed: string[] = [];
-    for (const [key, owner] of this.spills.entries()) {
-      if (owner === originKey) {
-        removed.push(key);
-      }
-    }
-    if (removed.length === 0) return;
+    const removed = this.spillTargets.get(originKey);
+    if (!removed || removed.size === 0) return;
+    this.spillTargets.delete(originKey);
     for (const key of removed) this.spills.delete(key);
     this.spillChanged = true;
     // Blockers for this origin are no longer blocked by this origin.

@@ -4,6 +4,7 @@
 import { BLANK, err, ExcelErrorCode, type ExcelValue } from "../model/value.js";
 import { excelCoerceNumber } from "../formula/coercion.js";
 import { serialToUtcDate, type ExcelDateSerial } from "../model/value.js";
+import { MAX_EXCEL_1900_SERIAL } from "../model/date-serial.js";
 
 export type DateOrError = { ok: true; date: Date } | { ok: false; error: ExcelValue };
 
@@ -11,7 +12,12 @@ export function dateFromSerial(value: ExcelValue | undefined): DateOrError {
   if (!value) return { ok: true, date: serialToUtcDate({ serial: 0, dateSystem: "1900" }) };
   const n = excelCoerceNumber(value);
   if (n.kind !== "number") return { ok: false, error: n };
-  return { ok: true, date: serialToUtcDate({ serial: n.value, dateSystem: "1900" }) };
+  if (!Number.isFinite(n.value) || n.value < 0 || n.value > MAX_EXCEL_1900_SERIAL) {
+    return { ok: false, error: err(ExcelErrorCode.Value) };
+  }
+  const date = serialToUtcDate({ serial: n.value, dateSystem: "1900" });
+  if (!Number.isFinite(date.getTime())) return { ok: false, error: err(ExcelErrorCode.Value) };
+  return { ok: true, date };
 }
 
 export function dateToSerial(date: Date): number {

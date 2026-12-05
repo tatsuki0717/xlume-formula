@@ -556,20 +556,21 @@ export function createBuiltinFunctions(): FunctionRegistry {
 
       if (found < 0 && (matchMode === -1 || matchMode === 1)) {
         let bestIndex = -1;
-        let bestDistance: number | undefined;
         for (const i of indices) {
-          const cmp = compareValues(itemAt(i), lookup);
+          const candidate = itemAt(i);
+          const cmp = compareValues(candidate, lookup);
           const eligible = matchMode === -1 ? cmp < 0 : cmp > 0;
           if (!eligible) continue;
-          const candidate = itemAt(i);
-          // Numeric distance selects the closest approximate value. For text or
-          // mixed types, retain the first eligible value in search order.
-          const distance = lookup.kind === "number" && candidate.kind === "number"
-            ? Math.abs(lookup.value - candidate.value)
-            : 0;
-          if (bestIndex < 0 || bestDistance === undefined || distance < bestDistance) {
+          if (bestIndex < 0) {
             bestIndex = i;
-            bestDistance = distance;
+            continue;
+          }
+          const best = itemAt(bestIndex);
+          const versusBest = compareValues(candidate, best);
+          // Approximate lookup chooses the extreme value on the requested side:
+          // the greatest lower value for -1, or the smallest greater value for 1.
+          if ((matchMode === -1 && versusBest > 0) || (matchMode === 1 && versusBest < 0)) {
+            bestIndex = i;
           }
         }
         found = bestIndex;
@@ -1259,8 +1260,8 @@ export function createBuiltinFunctions(): FunctionRegistry {
     if (a?.kind === "array") return num(a.width);
     return num(1);
   }));
-  add(fn("INDIRECT", "none", () => err(ExcelErrorCode.Ref)));
-  add(fn("OFFSET", "none", () => err(ExcelErrorCode.Ref)));
+  add(fn("INDIRECT", "volatile", () => err(ExcelErrorCode.Ref)));
+  add(fn("OFFSET", "volatile", () => err(ExcelErrorCode.Ref)));
   add(fn("TYPE", "none", (args) => {
     const v = args[0] ?? BLANK;
     if (v.kind === "number") return num(1);
