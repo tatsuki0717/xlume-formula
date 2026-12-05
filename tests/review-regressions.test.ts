@@ -20,6 +20,21 @@ describe("review regression fixes", () => {
     expect(wb.getValue(sheet, 0, 1)).toEqual(num(9));
   });
 
+
+  it("does not treat an OFFSET anchor covered by the spill as a value dependency", () => {
+    const wb = new Workbook();
+    const sheet = wb.addSheet();
+    wb.setValue(sheet, 0, 0, num(1));
+    wb.setValue(sheet, 1, 0, num(2));
+    wb.setValue(sheet, 0, 1, num(10));
+    wb.setFormula(sheet, 0, 2, "=OFFSET(C2,-1,-1)+A1:A2");
+    expect(wb.getValue(sheet, 0, 2)).toEqual(num(11));
+    expect(wb.getValue(sheet, 1, 2)).toEqual(num(12));
+    wb.setValue(sheet, 1, 0, num(5));
+    expect(wb.getValue(sheet, 0, 2)).toEqual(num(11));
+    expect(wb.getValue(sheet, 1, 2)).toEqual(num(15));
+  });
+
   it("propagates same-shape spill updates to references to spilled cells", () => {
     const wb = new Workbook();
     const sheet = wb.addSheet();

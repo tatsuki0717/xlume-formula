@@ -387,9 +387,14 @@ export class Workbook {
         break;
       }
       case "function": {
-        const volatility = this.functions.get(node.name.toUpperCase())?.volatility;
+        const upper = node.name.toUpperCase();
+        const volatility = this.functions.get(upper)?.volatility;
         if (volatility === "volatile" || volatility === "semi-volatile") flags.volatile = true;
-        for (const arg of node.args) this.collectDeps(arg, sheetId, row, col, deps, flags);
+        // OFFSET's first argument supplies only the anchor position. Its cell
+        // value is not read, so treating it as a value dependency can turn a
+        // spill that merely covers the anchor into a false circular reference.
+        const args = upper === "OFFSET" ? node.args.slice(1) : node.args;
+        for (const arg of args) this.collectDeps(arg, sheetId, row, col, deps, flags);
         break;
       }
       case "binary":
