@@ -317,6 +317,27 @@ export class FormulaEvaluator {
         }
         return { kind: "array", width: 1, height: values.length, values };
       }
+      case "intersection": {
+        const left = this.referenceRectFromNode(node.left, ctx);
+        const right = this.referenceRectFromNode(node.right, ctx);
+        if (!left || !right || left.sheet !== right.sheet) return err(ExcelErrorCode.Null);
+        const startRow = Math.max(left.startRow, right.startRow);
+        const endRow = Math.min(left.endRow, right.endRow);
+        const startColumn = Math.max(left.startColumn, right.startColumn);
+        const endColumn = Math.min(left.endColumn, right.endColumn);
+        if (startRow > endRow || startColumn > endColumn) return err(ExcelErrorCode.Null);
+        if (startRow === endRow && startColumn === endColumn) {
+          return ctx.getCell(left.sheet, startRow, startColumn);
+        }
+        return {
+          kind: "array",
+          width: endColumn - startColumn + 1,
+          height: endRow - startRow + 1,
+          values: ctx.getRangeValues(left.sheet, startRow, startColumn, endRow, endColumn),
+        };
+      }
+      case "external":
+        return err(ExcelErrorCode.Ref);
       case "spill":
       case "implicitIntersection": {
         if (node.kind === "implicitIntersection" && node.expr.kind === "range") {
@@ -415,6 +436,44 @@ export class FormulaEvaluator {
     } catch {
       return err(ExcelErrorCode.Ref);
     }
+  }
+
+  private referenceRectFromNode(
+    node: FormulaNode,
+    ctx: EvaluationContext,
+    depth = 0,
+  ): { sheet: number | string | undefined; startRow: number; startColumn: number; endRow: number; endColumn: number } | undefined {
+    if (depth > 8) return undefined;
+    if (node.kind === "reference") {
+      return {
+        sheet: node.sheet ?? ctx.sheetId,
+        startRow: node.address.row,
+        startColumn: node.address.column,
+        endRow: node.address.row,
+        endColumn: node.address.column,
+      };
+    }
+    if (node.kind === "range") {
+      return { sheet: node.sheet ?? ctx.sheetId, ...node.range };
+    }
+    if (node.kind === "intersection") {
+      const left = this.referenceRectFromNode(node.left, ctx, depth + 1);
+      const right = this.referenceRectFromNode(node.right, ctx, depth + 1);
+      if (!left || !right || left.sheet !== right.sheet) return undefined;
+      const startRow = Math.max(left.startRow, right.startRow);
+      const endRow = Math.min(left.endRow, right.endRow);
+      const startColumn = Math.max(left.startColumn, right.startColumn);
+      const endColumn = Math.min(left.endColumn, right.endColumn);
+      if (startRow > endRow || startColumn > endColumn) return undefined;
+      return { sheet: left.sheet, startRow, startColumn, endRow, endColumn };
+    }
+    if (node.kind === "name") {
+      const resolved = ctx.resolveName(node.name);
+      if (resolved !== undefined && !isExcelValue(resolved)) {
+        return this.referenceRectFromNode(resolved as FormulaNode, ctx, depth + 1);
+      }
+    }
+    return undefined;
   }
 
   private cellReferenceFromNode(node: FormulaNode, ctx: EvaluationContext): { sheet: number | string; row: number; col: number } | undefined {

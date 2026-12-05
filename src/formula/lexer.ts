@@ -6,6 +6,7 @@ export type FormulaToken =
   | { kind: "identifier"; value: string }
   | { kind: "function"; value: string }
   | { kind: "op"; value: string }
+  | { kind: "space" }
   | { kind: "ref"; value: string }
   | { kind: "lparen" }
   | { kind: "rparen" }
@@ -31,7 +32,8 @@ export function lexFormula(input: string): FormulaToken[] {
   while (i < s.length) {
     const c = s[i]!;
     if (/\s/.test(c)) {
-      i++;
+      while (i < s.length && /\s/.test(s[i]!)) i++;
+      tokens.push({ kind: "space" });
       continue;
     }
     if (c === "(") {
@@ -153,9 +155,9 @@ export function lexFormula(input: string): FormulaToken[] {
 
     // sheet-qualified / structured / A1 / name / function
     // Match sheet!'ref' or Sheet1!A1 or Table1[Col] or A1 or Name
-    const sheetRef = /^(?:'([^']+)'|([A-Za-z_][\w.]*))!/.exec(s.slice(i));
+    const sheetRef = /^(?:'((?:[^']|'')+)'|([A-Za-z_][\w.]*))!/.exec(s.slice(i));
     if (sheetRef) {
-      const sheet = sheetRef[1] ?? sheetRef[2]!;
+      const sheet = (sheetRef[1] ?? sheetRef[2]!).replace(/''/g, "'");
       i += sheetRef[0].length;
       const rest = /^(\$?[A-Za-z]+\$?\d+(?::\$?[A-Za-z]+\$?\d+)?|\$?[A-Za-z]+:\$?[A-Za-z]+|\$?\d+:\$?\d+)/.exec(
         s.slice(i),
@@ -224,5 +226,33 @@ export function lexFormula(input: string): FormulaToken[] {
 
     throw new Error(`Formula lex error at ${i}: ${s.slice(i, i + 20)}`);
   }
-  return tokens;
+  // Excel ignores whitespace almost everywhere. The important exception is
+  // the reference-intersection operator: whitespace between two reference-like
+  // operands. Keep only those whitespace tokens as an explicit operator so the
+  // parser does not have to reconstruct lexical context.
+  const normalized: FormulaToken[] = [];
+  const endsReference = (t: FormulaToken | undefined): boolean =>
+    !!t && (t.kind === "ref" || t.kind === "identifier" || t.kind === "rparen" || t.kind === "hash");
+  const startsReference = (t: FormulaToken | undefined): boolean =>
+    !!t && (t.kind === "ref" || t.kind === "identifier" || t.kind === "lparen" || t.kind === "at");
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const t = tokens[idx]!;
+    if (t.kind !== "space") {
+      normalized.push(t);
+      continue;
+    }
+    let prevIndex = normalized.length - 1;
+    const prev = normalized[prevIndex];
+    let next: FormulaToken | undefined;
+    for (let j = idx + 1; j < tokens.length; j++) {
+      if (tokens[j]!.kind !== "space") {
+        next = tokens[j];
+        break;
+      }
+    }
+    if (endsReference(prev) && startsReference(next)) {
+      normalized.push({ kind: "op", value: " " });
+    }
+  }
+  return normalized;
 }

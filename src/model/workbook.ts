@@ -356,10 +356,20 @@ export class Workbook {
       case "union":
         for (const item of node.items) this.collectDeps(item, sheetId, row, col, deps, flags);
         break;
-      case "intersection":
-        this.collectDeps(node.left, sheetId, row, col, deps, flags);
-        this.collectDeps(node.right, sheetId, row, col, deps, flags);
+      case "intersection": {
+        // Only the intersected rectangle is a real precedent. Collecting both
+        // operands would make formulas such as A1=(A1:B2 B2:C3) look circular
+        // even though the intersection itself is just B2.
+        const rect = this.referenceRectFromNode(node, sheetId);
+        if (rect) {
+          for (let r = rect.startRow; r <= rect.endRow; r++) {
+            for (let c = rect.startColumn; c <= rect.endColumn; c++) {
+              deps.add(this.globalKey(rect.sheetId, r, c));
+            }
+          }
+        }
         break;
+      }
       case "unary":
         this.collectDeps(node.expr, sheetId, row, col, deps, flags);
         break;
@@ -381,6 +391,52 @@ export class Workbook {
         break;
     }
     return deps;
+  }
+
+  private referenceRectFromNode(
+    node: FormulaNode,
+    sheetId: number,
+    depth = 0,
+  ): { sheetId: number; startRow: number; startColumn: number; endRow: number; endColumn: number } | undefined {
+    if (depth > 8) return undefined;
+    const resolveSheet = (sheet: string | undefined): number | undefined => {
+      if (sheet === undefined) return sheetId;
+      return this.sheetId(sheet);
+    };
+    if (node.kind === "reference") {
+      const id = resolveSheet(node.sheet);
+      if (id === undefined) return undefined;
+      return {
+        sheetId: id,
+        startRow: node.address.row,
+        startColumn: node.address.column,
+        endRow: node.address.row,
+        endColumn: node.address.column,
+      };
+    }
+    if (node.kind === "range") {
+      const id = resolveSheet(node.sheet);
+      if (id === undefined) return undefined;
+      return { sheetId: id, ...node.range };
+    }
+    if (node.kind === "intersection") {
+      const left = this.referenceRectFromNode(node.left, sheetId, depth + 1);
+      const right = this.referenceRectFromNode(node.right, sheetId, depth + 1);
+      if (!left || !right || left.sheetId !== right.sheetId) return undefined;
+      const startRow = Math.max(left.startRow, right.startRow);
+      const endRow = Math.min(left.endRow, right.endRow);
+      const startColumn = Math.max(left.startColumn, right.startColumn);
+      const endColumn = Math.min(left.endColumn, right.endColumn);
+      if (startRow > endRow || startColumn > endColumn) return undefined;
+      return { sheetId: left.sheetId, startRow, startColumn, endRow, endColumn };
+    }
+    if (node.kind === "name") {
+      const resolved = this.names.get(node.name.toUpperCase());
+      if (resolved && typeof resolved === "object" && "kind" in resolved) {
+        return this.referenceRectFromNode(resolved as FormulaNode, sheetId, depth + 1);
+      }
+    }
+    return undefined;
   }
 
   private addReferenceDep(
