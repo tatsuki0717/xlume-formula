@@ -3,13 +3,14 @@
  */
 import {
   BLANK,
+  bool,
   err,
   ExcelErrorCode,
   num,
   str,
   type ExcelValue,
 } from "../model/value.js";
-import { excelCoerceNumber, excelCoerceString } from "../formula/coercion.js";
+import { excelCoerceBoolean, excelCoerceNumber, excelCoerceString } from "../formula/coercion.js";
 import type { ExcelFunction } from "../formula/functions-types.js";
 import {
   addMonths,
@@ -60,6 +61,71 @@ function yearFrac(d1: Date, d2: Date, basis: number): number {
   const days = daysBetween(d1, d2, basis);
   const yd = yearDays(basis, d2);
   return days / yd;
+}
+
+function isMonthEnd(date: Date): boolean {
+  return date.getUTCDate() === new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+}
+
+function addCouponMonths(date: Date, months: number, endOfMonth: boolean): Date {
+  const shifted = addMonths(date, months);
+  if (!endOfMonth) return shifted;
+  return new Date(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth() + 1, 0));
+}
+
+function couponDate(anchor: Date, periods: number, stepMonths: number, endOfMonth: boolean): Date {
+  // Always calculate from the anchor. Iterating from a clamped short month
+  // would permanently drift later coupon dates away from the anchor day.
+  return addCouponMonths(anchor, periods * stepMonths, endOfMonth);
+}
+
+function couponPeriodAround(date: Date, anchor: Date, frequency: number): { previous: Date; next: Date } {
+  const step = 12 / frequency;
+  const endOfMonth = isMonthEnd(anchor);
+  const monthDiff =
+    (date.getUTCFullYear() - anchor.getUTCFullYear()) * 12 +
+    (date.getUTCMonth() - anchor.getUTCMonth());
+  let periods = Math.floor(monthDiff / step);
+  for (let guard = 0; guard < 1000; guard++) {
+    const previous = couponDate(anchor, periods, step, endOfMonth);
+    const next = couponDate(anchor, periods + 1, step, endOfMonth);
+    if (date.getTime() < previous.getTime()) {
+      periods--;
+      continue;
+    }
+    if (date.getTime() >= next.getTime()) {
+      periods++;
+      continue;
+    }
+    return { previous, next };
+  }
+  // A valid Excel date range is far too small to reach this fallback.
+  return { previous: cloneDate(anchor), next: couponDate(anchor, 1, step, endOfMonth) };
+}
+
+function normalCouponDays(previous: Date, next: Date, frequency: number, basis: number): number {
+  // In 30/360-style bases every normal coupon period has a fixed length.
+  // Actual-style bases use the actual length of the surrounding coupon period.
+  if (basis === 0 || basis === 2 || basis === 4) return 360 / frequency;
+  if (basis === 3) return 365 / frequency;
+  return daysBetween(previous, next, 1);
+}
+
+/** Number of coupon periods elapsed, using a coupon date as the schedule anchor. */
+function couponPeriodRatio(start: Date, end: Date, anchor: Date, frequency: number, basis: number): number {
+  let current = cloneDate(start);
+  let elapsed = 0;
+  for (let guard = 0; guard < 1000; guard++) {
+    const period = couponPeriodAround(current, anchor, frequency);
+    const denominator = normalCouponDays(period.previous, period.next, frequency, basis);
+    if (denominator === 0) return elapsed;
+    if (end.getTime() <= period.next.getTime()) {
+      return elapsed + daysBetween(current, end, basis) / denominator;
+    }
+    elapsed += daysBetween(current, period.next, basis) / denominator;
+    current = cloneDate(period.next);
+  }
+  return elapsed;
 }
 
 // ------------------------------------------------------------------
@@ -472,17 +538,30 @@ export function registerFinancial2Functions(add: (f: ExcelFunction) => void): vo
     const firstInterest = dateOrError(args[1]);
     const settlement = dateOrError(args[2]);
     const rate = requireNumber(args[3], 0);
-    const par = requireNumber(args[4], 0);
+    const parArg = args[4] === undefined || args[4].kind === "omitted" ? undefined : args[4];
+    const calcMethodArg = args[7] === undefined || args[7].kind === "omitted" ? undefined : args[7];
+    const par = requireNumber(parArg, 1000);
     const frequency = requireNumber(args[5], 0);
     const basis = requireNumber(args[6] ?? BLANK, 0);
-    if (!issue.ok || !firstInterest.ok || !settlement.ok || !rate.ok || !par.ok || !frequency.ok || !basis.ok) return err(ExcelErrorCode.Value);
+    const calcMethodValue = calcMethodArg === undefined ? bool(true) : excelCoerceBoolean(calcMethodArg);
+    if (!issue.ok || !firstInterest.ok || !settlement.ok || !rate.ok || !par.ok || !frequency.ok || !basis.ok || calcMethodValue.kind !== "boolean") {
+      return err(ExcelErrorCode.Value);
+    }
     if (rate.value <= 0 || par.value <= 0) return err(ExcelErrorCode.Num);
-    if (![1, 2, 4].includes(frequency.value)) return err(ExcelErrorCode.Num);
-    if (basis.value < 0 || basis.value > 4) return err(ExcelErrorCode.Num);
-    if (settlement.date.getTime() <= issue.date.getTime()) return err(ExcelErrorCode.Num);
+    // Excel truncates frequency and basis before validating them.
     const b = Math.trunc(basis.value);
-    // Simplified accrued interest following YEARFRAC from issue to settlement
-    return num(par.value * rate.value * yearFrac(issue.date, settlement.date, b));
+    const freq = Math.trunc(frequency.value);
+    if (![1, 2, 4].includes(freq)) return err(ExcelErrorCode.Num);
+    if (b < 0 || b > 4) return err(ExcelErrorCode.Num);
+    if (settlement.date.getTime() <= issue.date.getTime()) return err(ExcelErrorCode.Num);
+    // ACCRINT accrues in quasi-coupon units: par * rate / frequency times
+    // the number of elapsed coupon periods. calc_method only applies after
+    // the first interest date.
+    const start = !calcMethodValue.value && settlement.date.getTime() > firstInterest.date.getTime()
+      ? firstInterest.date
+      : issue.date;
+    const elapsedCoupons = couponPeriodRatio(start, settlement.date, firstInterest.date, freq, b);
+    return num(par.value * rate.value * elapsedCoupons / freq);
   }));
 
   add(fn("MIRR", "none", (args) => {

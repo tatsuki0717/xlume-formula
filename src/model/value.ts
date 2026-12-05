@@ -1,3 +1,5 @@
+import { serialToDateParts1900 } from "./date-serial.js";
+
 export enum ExcelErrorCode {
   Null = "#NULL!",
   Div0 = "#DIV/0!",
@@ -112,13 +114,17 @@ export interface ExcelDateSerial {
 
 /** Presentation-boundary conversion only — never store Date in the model. */
 export function serialToUtcDate(serial: ExcelDateSerial): Date {
-  const epoch = serial.dateSystem === "1904"
-    ? Date.UTC(1904, 0, 1)
-    : Date.UTC(1899, 11, 30);
-  // Excel's 1900 leap-year bug: serials >= 60 are off by one vs real calendar
-  let s = serial.serial;
-  if (serial.dateSystem === "1900" && s >= 60) {
-    // Keep Excel semantics: do not "fix" the bug in conversion from serial
+  const dayMs = 86400000;
+  if (serial.dateSystem === "1904") {
+    return new Date(Date.UTC(1904, 0, 1) + serial.serial * dayMs);
   }
-  return new Date(epoch + s * 86400000);
+  const whole = Math.floor(serial.serial);
+  const fraction = serial.serial - whole;
+  const parts = serialToDateParts1900(whole);
+  if (!parts) return new Date(Date.UTC(1899, 11, 30) + serial.serial * dayMs);
+  // JavaScript Date cannot represent Excel's fictional 1900-02-29. Keep the
+  // previous real-calendar approximation for that single presentation-only date.
+  const month = parts.month === 2 && parts.day === 29 && parts.year === 1900 ? 1 : parts.month - 1;
+  const day = parts.month === 2 && parts.day === 29 && parts.year === 1900 ? 28 : parts.day;
+  return new Date(Date.UTC(parts.year, month, day) + fraction * dayMs);
 }

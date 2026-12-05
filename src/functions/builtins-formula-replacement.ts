@@ -100,7 +100,7 @@ export function registerFormulaReplacementFunctions(add: (f: ExcelFunction) => v
 
   // Lookup
   add(fn("HSTACK", "none", (args) => {
-    const arrays = args.filter((a) => a.kind === "array") as ArrayValue[];
+    const arrays = args.map((a): ArrayValue => a.kind === "array" ? a : { kind: "array", width: 1, height: 1, values: [a] });
     if (arrays.length === 0) return err(ExcelErrorCode.Value);
     const height = Math.max(...arrays.map((a) => a.height));
     const width = arrays.reduce((s, a) => s + a.width, 0);
@@ -117,7 +117,7 @@ export function registerFormulaReplacementFunctions(add: (f: ExcelFunction) => v
   }));
 
   add(fn("VSTACK", "none", (args) => {
-    const arrays = args.filter((a) => a.kind === "array") as ArrayValue[];
+    const arrays = args.map((a): ArrayValue => a.kind === "array" ? a : { kind: "array", width: 1, height: 1, values: [a] });
     if (arrays.length === 0) return err(ExcelErrorCode.Value);
     const width = Math.max(...arrays.map((a) => a.width));
     const height = arrays.reduce((s, a) => s + a.height, 0);

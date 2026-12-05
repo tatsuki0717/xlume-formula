@@ -27,6 +27,12 @@ export interface EvaluationContext {
   }): ExcelValue | undefined;
   /** Return the formula text of a cell, if any. Used by FORMULATEXT/ISFORMULA. */
   getFormulaText?(sheet: number | string | undefined, row: number, column: number): string | undefined;
+  /** Return the materialized spill rectangle rooted at a cell, when that cell is spilling an array. */
+  getSpillRange?(
+    sheet: number | string | undefined,
+    row: number,
+    column: number,
+  ): { startRow: number; startColumn: number; endRow: number; endColumn: number } | undefined;
   resolveName(name: string): FormulaNode | ExcelValue | undefined;
   resolveTableColumn(table: string, column?: string): ExcelValue[];
   todaySerial(): number;

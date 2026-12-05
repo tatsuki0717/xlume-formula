@@ -151,37 +151,18 @@ export class FormulaEvaluator {
       }
       case "unary": {
         const v = this.evaluate(node.expr, ctx);
-        if (node.op === "-") return excelMultiply(v, num(-1));
-        if (node.op === "+") return excelCoerceNumber(v);
-        if (node.op === "%") return excelDivide(excelCoerceNumber(v), num(100));
-        return err(ExcelErrorCode.Value);
+        if (v.kind === "array") {
+          return {
+            ...v,
+            values: v.values.map((item) => this.evaluateUnaryScalar(node.op, item)),
+          };
+        }
+        return this.evaluateUnaryScalar(node.op, v);
       }
       case "binary": {
         const l = this.evaluate(node.left, ctx);
         const r = this.evaluate(node.right, ctx);
-        switch (node.op) {
-          case "+":
-            return excelAdd(l, r);
-          case "-":
-            return excelSubtract(l, r);
-          case "*":
-            return excelMultiply(l, r);
-          case "/":
-            return excelDivide(l, r);
-          case "^":
-            return excelPower(l, r);
-          case "&":
-            return excelConcat(l, r);
-          case "=":
-          case "<>":
-          case "<":
-          case ">":
-          case "<=":
-          case ">=":
-            return excelCompare(l, r, node.op);
-          default:
-            return err(ExcelErrorCode.Value);
-        }
+        return this.evaluateBinaryValues(l, r, node.op);
       }
       case "reference":
         if (node.address.row < 0) return err(ExcelErrorCode.Ref);
@@ -201,6 +182,18 @@ export class FormulaEvaluator {
       }
       case "function": {
         const upper = node.name.toUpperCase();
+        if (upper === "IF") {
+          return this.evalIf(node.args, ctx);
+        }
+        if (upper === "IFERROR") {
+          return this.evalIfError(node.args, ctx);
+        }
+        if (upper === "IFNA") {
+          return this.evalIfNa(node.args, ctx);
+        }
+        if (upper === "CHOOSE") {
+          return this.evalChoose(node.args, ctx);
+        }
         if (upper === "INDIRECT") {
           return this.evalIndirect(node.args, ctx);
         }
@@ -317,9 +310,43 @@ export class FormulaEvaluator {
         }
         return { kind: "array", width: 1, height: values.length, values };
       }
-      case "spill":
+      case "intersection": {
+        const left = this.referenceRectFromNode(node.left, ctx);
+        const right = this.referenceRectFromNode(node.right, ctx);
+        if (!left || !right || left.sheet !== right.sheet) return err(ExcelErrorCode.Null);
+        const startRow = Math.max(left.startRow, right.startRow);
+        const endRow = Math.min(left.endRow, right.endRow);
+        const startColumn = Math.max(left.startColumn, right.startColumn);
+        const endColumn = Math.min(left.endColumn, right.endColumn);
+        if (startRow > endRow || startColumn > endColumn) return err(ExcelErrorCode.Null);
+        if (startRow === endRow && startColumn === endColumn) {
+          return ctx.getCell(left.sheet, startRow, startColumn);
+        }
+        return {
+          kind: "array",
+          width: endColumn - startColumn + 1,
+          height: endRow - startRow + 1,
+          values: ctx.getRangeValues(left.sheet, startRow, startColumn, endRow, endColumn),
+        };
+      }
+      case "external":
+        return err(ExcelErrorCode.Ref);
+      case "spill": {
+        if (node.expr.kind === "reference") {
+          const sheet = node.expr.sheet ?? ctx.sheetId;
+          const region = ctx.getSpillRange?.(sheet, node.expr.address.row, node.expr.address.column);
+          if (!region) return err(ExcelErrorCode.Ref);
+          return {
+            kind: "array",
+            width: region.endColumn - region.startColumn + 1,
+            height: region.endRow - region.startRow + 1,
+            values: ctx.getRangeValues(sheet, region.startRow, region.startColumn, region.endRow, region.endColumn),
+          };
+        }
+        return this.evaluate(node.expr, ctx);
+      }
       case "implicitIntersection": {
-        if (node.kind === "implicitIntersection" && node.expr.kind === "range") {
+        if (node.expr.kind === "range") {
           // @ on a range: pick the element on the formula cell's row (for a
           // vertical range), column (horizontal), or both (2-D block).
           // Outside the range's span Excel returns #VALUE!.
@@ -360,8 +387,106 @@ export class FormulaEvaluator {
     }
   }
 
+  private evaluateUnaryScalar(op: string, value: ExcelValue): ExcelValue {
+    if (op === "-") return excelMultiply(value, num(-1));
+    if (op === "+") return excelCoerceNumber(value);
+    if (op === "%") return excelDivide(excelCoerceNumber(value), num(100));
+    return err(ExcelErrorCode.Value);
+  }
+
+  private evaluateBinaryScalar(left: ExcelValue, right: ExcelValue, op: string): ExcelValue {
+    switch (op) {
+      case "+":
+        return excelAdd(left, right);
+      case "-":
+        return excelSubtract(left, right);
+      case "*":
+        return excelMultiply(left, right);
+      case "/":
+        return excelDivide(left, right);
+      case "^":
+        return excelPower(left, right);
+      case "&":
+        return excelConcat(left, right);
+      case "=":
+      case "<>":
+      case "<":
+      case ">":
+      case "<=":
+      case ">=":
+        return excelCompare(left, right, op);
+      default:
+        return err(ExcelErrorCode.Value);
+    }
+  }
+
+  private evaluateBinaryValues(left: ExcelValue, right: ExcelValue, op: string): ExcelValue {
+    if (left.kind !== "array" && right.kind !== "array") {
+      return this.evaluateBinaryScalar(left, right, op);
+    }
+    const a: ArrayValue = left.kind === "array" ? left : { kind: "array", width: 1, height: 1, values: [left] };
+    const b: ArrayValue = right.kind === "array" ? right : { kind: "array", width: 1, height: 1, values: [right] };
+    const height = Math.max(a.height, b.height);
+    const width = Math.max(a.width, b.width);
+    if (
+      (a.height !== 1 && a.height !== height) ||
+      (b.height !== 1 && b.height !== height) ||
+      (a.width !== 1 && a.width !== width) ||
+      (b.width !== 1 && b.width !== width)
+    ) {
+      return err(ExcelErrorCode.Value);
+    }
+    const at = (arr: ArrayValue, row: number, column: number): ExcelValue => {
+      const rr = arr.height === 1 ? 0 : row;
+      const cc = arr.width === 1 ? 0 : column;
+      return arr.values[rr * arr.width + cc] ?? BLANK;
+    };
+    const values: ExcelValue[] = [];
+    for (let row = 0; row < height; row++) {
+      for (let column = 0; column < width; column++) {
+        values.push(this.evaluateBinaryScalar(at(a, row, column), at(b, row, column), op));
+      }
+    }
+    return { kind: "array", width, height, values };
+  }
+
   evaluateText(formula: string, ctx: EvaluationContext): ExcelValue {
     return this.evaluate(parseFormula(formula), ctx);
+  }
+  private functionArgument(args: FormulaNode[], index: number, ctx: EvaluationContext): ExcelValue {
+    const node = args[index];
+    if (!node) return omitted();
+    if (node.kind === "missing") return omitted();
+    return this.evaluate(node, ctx);
+  }
+
+  private evalIf(args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
+    // IF is lazy: the unused branch is not calculated and therefore cannot
+    // create a dynamic circular reference merely by appearing in the formula.
+    const c = excelCoerceBoolean(this.functionArgument(args, 0, ctx));
+    if (c.kind === "error") return c;
+    if (c.kind === "boolean" && c.value) return args[1] ? this.functionArgument(args, 1, ctx) : num(0);
+    return args[2] ? this.functionArgument(args, 2, ctx) : bool(false);
+  }
+
+  private evalIfError(args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
+    const value = this.functionArgument(args, 0, ctx);
+    if (value.kind === "error") return this.functionArgument(args, 1, ctx);
+    return value;
+  }
+
+  private evalIfNa(args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
+    const value = this.functionArgument(args, 0, ctx);
+    if (value.kind === "error" && value.code === ExcelErrorCode.NA) return this.functionArgument(args, 1, ctx);
+    return value;
+  }
+
+  private evalChoose(args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
+    const idx = excelCoerceNumber(this.functionArgument(args, 0, ctx));
+    if (idx.kind !== "number") return idx;
+    const i = Math.floor(idx.value);
+    if (i < 1 || i >= args.length) return err(ExcelErrorCode.Value);
+    return this.functionArgument(args, i, ctx);
   }
 
   private evalIndirect(args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
@@ -415,6 +540,44 @@ export class FormulaEvaluator {
     } catch {
       return err(ExcelErrorCode.Ref);
     }
+  }
+
+  private referenceRectFromNode(
+    node: FormulaNode,
+    ctx: EvaluationContext,
+    depth = 0,
+  ): { sheet: number | string | undefined; startRow: number; startColumn: number; endRow: number; endColumn: number } | undefined {
+    if (depth > 8) return undefined;
+    if (node.kind === "reference") {
+      return {
+        sheet: node.sheet ?? ctx.sheetId,
+        startRow: node.address.row,
+        startColumn: node.address.column,
+        endRow: node.address.row,
+        endColumn: node.address.column,
+      };
+    }
+    if (node.kind === "range") {
+      return { sheet: node.sheet ?? ctx.sheetId, ...node.range };
+    }
+    if (node.kind === "intersection") {
+      const left = this.referenceRectFromNode(node.left, ctx, depth + 1);
+      const right = this.referenceRectFromNode(node.right, ctx, depth + 1);
+      if (!left || !right || left.sheet !== right.sheet) return undefined;
+      const startRow = Math.max(left.startRow, right.startRow);
+      const endRow = Math.min(left.endRow, right.endRow);
+      const startColumn = Math.max(left.startColumn, right.startColumn);
+      const endColumn = Math.min(left.endColumn, right.endColumn);
+      if (startRow > endRow || startColumn > endColumn) return undefined;
+      return { sheet: left.sheet, startRow, startColumn, endRow, endColumn };
+    }
+    if (node.kind === "name") {
+      const resolved = ctx.resolveName(node.name);
+      if (resolved !== undefined && !isExcelValue(resolved)) {
+        return this.referenceRectFromNode(resolved as FormulaNode, ctx, depth + 1);
+      }
+    }
+    return undefined;
   }
 
   private cellReferenceFromNode(node: FormulaNode, ctx: EvaluationContext): { sheet: number | string; row: number; col: number } | undefined {
@@ -549,7 +712,7 @@ export class FormulaEvaluator {
   }
 
   private evalLambda(args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
-    if (args.length === 0) return err(ExcelErrorCode.Value);
+    if (args.length === 0 || args.length - 1 > 253) return err(ExcelErrorCode.Value);
     const params: string[] = [];
     const optionalParams: string[] = [];
     for (let i = 0; i < args.length - 1; i++) {
@@ -586,9 +749,13 @@ export class FormulaEvaluator {
 
   private callLambda(lambda: LambdaValue, args: FormulaNode[], ctx: EvaluationContext): ExcelValue {
     const values: ExcelValue[] = [];
-    for (let i = 0; i < lambda.params.length; i++) {
-      const a = args[i];
-      if (a === undefined || a.kind === "missing") values.push(omitted());
+    // Evaluate exactly the arguments present at the call site. Trailing empty
+    // arguments (the second comma in (1,)) count as supplied-but-omitted,
+    // while a short argument list is arity-checked against required LAMBDA
+    // parameters by callLambdaValues.
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (a.kind === "missing") values.push(omitted());
       else values.push(this.evaluate(a, ctx));
     }
     return this.callLambdaValues(lambda, values, ctx);
@@ -1359,7 +1526,9 @@ export function parseR1C1Range(
 export function flattenArgs(args: ExcelValue[]): ExcelValue[] {
   const out: ExcelValue[] = [];
   for (const a of args) {
-    if (a.kind === "array") out.push(...a.values);
+    if (a.kind === "array") {
+      for (const item of a.values) out.push(item);
+    }
     else out.push(a);
   }
   return out;

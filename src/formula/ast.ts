@@ -27,6 +27,10 @@ class Parser {
   parse(): FormulaNode {
     if (this.tokens.length === 0) return { kind: "missing" };
     const n = this.parseUnion();
+    if (this.i < this.tokens.length) {
+      const t = this.tokens[this.i]!;
+      throw new Error(`Unexpected token in formula: ${t.kind}`);
+    }
     return n;
   }
 
@@ -138,6 +142,12 @@ class Parser {
       const args = this.parseArgListAfterLParen();
       primary = { kind: "call", callee: primary, args };
     }
+    // Whitespace that survived lexing is the reference-intersection operator.
+    while (this.peek()?.kind === "op" && (this.peek() as { value: string }).value === " ") {
+      this.take();
+      const right = this.parseUnary();
+      primary = { kind: "intersection", left: primary, right };
+    }
     return primary;
   }
 
@@ -168,7 +178,7 @@ class Parser {
 
   private parsePrimary(): FormulaNode {
     const t = this.peek();
-    if (!t) return { kind: "missing" };
+    if (!t) throw new Error("Unexpected end of formula");
 
     if (t.kind === "number") {
       this.take();
@@ -262,8 +272,8 @@ class Parser {
       return { kind: "array", rows };
     }
 
-    this.take();
-    return { kind: "missing" };
+    const unexpected = this.take();
+    throw new Error(`Unexpected token in formula: ${unexpected.kind}`);
   }
 
   private parseRefToken(value: string): FormulaNode {
@@ -278,6 +288,15 @@ class Parser {
     if (bang >= 0) {
       sheet = value.slice(0, bang).replace(/^'|'$/g, "");
       ref = value.slice(bang + 1);
+    }
+    const external = sheet ? /^\[([^\]]+)\](.*)$/.exec(sheet) : null;
+    if (external) {
+      return {
+        kind: "external",
+        workbook: external[1]!,
+        sheet: external[2] || undefined,
+        ref,
+      };
     }
     if (ref.includes(":")) {
       return { kind: "range", sheet, range: parseA1Range(ref) };

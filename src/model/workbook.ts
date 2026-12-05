@@ -7,6 +7,7 @@
  * recalc pass when their shape changes.
  */
 import { parseFormula, type FormulaNode } from "../formula/ast.js";
+import { parseA1 } from "./address.js";
 import { FormulaEvaluator } from "../formula/evaluator.js";
 import type { EvaluationContext } from "../formula/functions-types.js";
 import { createBuiltinFunctions } from "../functions/builtins.js";
@@ -26,6 +27,19 @@ interface Sheet {
 interface Cell {
   formula?: string;
   value?: ExcelValue;
+}
+
+interface RangeDependency {
+  sheetId: number;
+  startRow: number;
+  startColumn: number;
+  endRow: number;
+  endColumn: number;
+}
+
+interface DependencyFlags {
+  volatile: boolean;
+  ranges: RangeDependency[];
 }
 
 function cellKey(row: number, col: number): string {
@@ -77,6 +91,10 @@ export class Workbook {
 
   // Map from "sheetId:row:col" to "sheetId:row:col" of the formula that spilled here.
   private spills = new Map<string, string>();
+  /** Reverse spill index: origin key -> keys currently occupied by its spill. */
+  private spillTargets = new Map<string, Set<string>>();
+  /** Bounding rectangles of active spills, keyed by origin. */
+  private spillRegions = new Map<string, RangeDependency>();
   // Named values/ranges. Names stored upper-case.
   private names = new Map<string, ExcelValue | FormulaNode>();
 
@@ -84,6 +102,21 @@ export class Workbook {
   private deps = new Map<string, Set<string>>();
   /** Reverse dependency graph: key -> set of keys that depend on it. */
   private dependents = new Map<string, Set<string>>();
+  /** Compact large-range dependencies, keyed by dependent formula cell. */
+  private rangeDeps = new Map<string, RangeDependency[]>();
+  /** Order-only dynamic precedents (not circular-reference evidence). */
+  private orderDeps = new Map<string, Set<string>>();
+  /** Cells actually read during the latest evaluation of each formula. */
+  private runtimeCellDeps = new Map<string, Set<string>>();
+  /** Large ranges actually read during the latest evaluation of each formula. */
+  private runtimeCompactRangeDeps = new Map<string, RangeDependency[]>();
+  /** All range reads retained for same-pass staleness checks. */
+  private runtimeReadRanges = new Map<string, RangeDependency[]>();
+  /** Monotonic clock used to detect values written after a reader completed. */
+  private calculationClock = 0;
+  private writeSequences = new Map<string, number>();
+  private completionSequences = new Map<string, number>();
+  private recentWrites: Array<{ address: WorkbookCellAddress; sequence: number }> = [];
   /** Formula cells that contain volatile functions. */
   private volatileCells = new Set<string>();
   /** Formula cells whose formula references their own cell (self-loop,
@@ -93,11 +126,6 @@ export class Workbook {
   private spillChanged = false;
   /** Cells that are currently blocking a dynamic-array spill: blocker key -> origins. */
   private spillBlockers = new Map<string, Set<string>>();
-
-  private volatileFunctions = new Set<string>([
-    "RAND", "RANDBETWEEN", "RANDARRAY", "NOW", "TODAY",
-    "INFO", "CELL", "INDIRECT", "OFFSET", "INDEX",
-  ]);
 
   private nextSheetId = 1;
 
@@ -130,7 +158,7 @@ export class Workbook {
       }
       // DFS from start's dependencies looking for a path back to start.
       const seen = new Set<string>();
-      const stack = [...(this.deps.get(start) ?? [])];
+      const stack = [...this.formulaDeps(start)];
       while (stack.length > 0) {
         const k = stack.pop()!;
         if (k === start) {
@@ -139,7 +167,7 @@ export class Workbook {
         }
         if (seen.has(k)) continue;
         seen.add(k);
-        for (const d of this.deps.get(k) ?? []) stack.push(d);
+        if (this.formulaCells.has(k)) for (const d of this.formulaDeps(k)) stack.push(d);
       }
     }
     return cycles;
@@ -161,6 +189,10 @@ export class Workbook {
 
   defineName(name: string, value: ExcelValue | FormulaNode): void {
     this.names.set(name.toUpperCase(), value);
+    // Name resolution is part of dependency collection, so changing a name can
+    // change the graph itself. Rebuild and recalculate conservatively.
+    for (const key of this.formulaCells) this.rebuildDeps(key);
+    this.recalcAll();
   }
 
   setFormula(sheetId: number, row: number, col: number, formula: string): void {
@@ -171,7 +203,7 @@ export class Workbook {
     this.formulaCells.add(key);
     this.clearSpill(sheetId, row, col);
     this.rebuildDeps(key);
-    const dirty = [key, ...this.blockerOrigins(key)];
+    const dirty = [key, ...this.spillOwnerFor(key), ...this.blockerOrigins(key)];
     this.recalcDirty(dirty);
   }
 
@@ -183,8 +215,13 @@ export class Workbook {
     this.formulaCells.delete(key);
     this.clearSpill(sheetId, row, col);
     this.rebuildDeps(key);
-    const dirty = [key, ...this.blockerOrigins(key)];
+    const dirty = [key, ...this.spillOwnerFor(key), ...this.blockerOrigins(key)];
     this.recalcDirty(dirty);
+  }
+
+  private spillOwnerFor(key: string): string[] {
+    const owner = this.spills.get(key);
+    return owner ? [owner] : [];
   }
 
   private blockerOrigins(key: string): string[] {
@@ -214,31 +251,31 @@ export class Workbook {
     for (const key of changedKeys) {
       this.addWithDependents(key, dirty);
     }
-    for (const key of this.volatileCells) dirty.add(key);
+    for (const key of this.volatileCells) {
+      dirty.add(key);
+      this.addWithDependents(key, dirty);
+    }
 
     // Circular references (C-007): with iteration off, Excel pins cycle
     // cells to 0 and calculates everything else against that. With
     // iteration on, cycle cells are re-evaluated until the largest change
     // in a pass falls below iterateDelta, at most iterateCount passes.
-    const cycleCells = this.findCycleCells(dirty);
-    const iterate = this.calcOptions.iterateEnabled && cycleCells.size > 0;
+    let cycleCells = this.findCycleCells(dirty);
     if (cycleCells.size > 0 && !this.calcOptions.iterateEnabled) {
-      for (const key of cycleCells) {
-        const { sheetId, row, column } = this.parseGlobalKey(key);
-        const cell = this.cells.get(sheetId)?.get(cellKey(row, column));
-        if (cell) cell.value = num(0);
-        dirty.delete(key);
-      }
+      this.pinCycleCells(cycleCells, dirty);
     }
 
-    const maxPasses = iterate
+    const maxPasses = this.calcOptions.iterateEnabled
       ? Math.max(1, this.calcOptions.iterateCount)
       : Math.max(1, this.formulaCells.size + 1);
-    for (let pass = 0; pass < maxPasses; pass++) {
+    let active = new Set(dirty);
+    this.recentWrites = [];
+
+    for (let pass = 0; pass < maxPasses && active.size > 0; pass++) {
       this.spillChanged = false;
-      const order = this.topologicalOrder(dirty);
-      let changed = false;
-      let cycleMaxChange = 0;
+      const order = this.topologicalOrder(active);
+      const passChanges = new Map<string, number>();
+      const evaluated: string[] = [];
       for (const key of order) {
         if (!this.formulaCells.has(key)) continue;
         const { sheetId, row, column } = this.parseGlobalKey(key);
@@ -246,38 +283,139 @@ export class Workbook {
         if (!cell) continue;
         const oldValue = cell.value;
         const newValue = this.evaluateCell(sheetId, row, column);
+        evaluated.push(key);
         if (!valuesEqual(oldValue, newValue)) {
           cell.value = newValue;
-          changed = true;
-          if (cycleCells.has(key)) {
-            cycleMaxChange = Math.max(
-              cycleMaxChange,
-              oldValue?.kind === "number" && newValue.kind === "number"
-                ? Math.abs(newValue.value - oldValue.value)
-                : Number.POSITIVE_INFINITY,
-            );
-          }
+          this.markCellWritten(key);
+          passChanges.set(
+            key,
+            oldValue?.kind === "number" && newValue.kind === "number"
+              ? Math.abs(newValue.value - oldValue.value)
+              : Number.POSITIVE_INFINITY,
+          );
           for (const dep of this.dependents.get(key) ?? []) dirty.add(dep);
         }
       }
-      if (iterate && cycleMaxChange < this.calcOptions.iterateDelta && !this.spillChanged) break;
-      if (!changed && !this.spillChanged) break;
-      // A spill shape changed or a volatile/dynamic value changed:
-      // recompute all formula cells that might be affected by spills.
-      if (this.spillChanged) {
-        for (const key of this.formulaCells) dirty.add(key);
+
+      // INDIRECT/OFFSET reads are data-dependent, so a dynamic cycle can be
+      // discovered only after evaluating a pass. Add those edges before
+      // deciding whether circular cells must be pinned or iterated.
+      cycleCells = this.findCycleCells(dirty);
+      const iterate = this.calcOptions.iterateEnabled && cycleCells.size > 0;
+      if (cycleCells.size > 0 && !this.calcOptions.iterateEnabled) {
+        this.pinCycleCells(cycleCells, dirty);
       }
+
+      let cycleMaxChange = 0;
+      for (const key of cycleCells) {
+        cycleMaxChange = Math.max(cycleMaxChange, passChanges.get(key) ?? 0);
+      }
+      const stale = this.staleReaders(evaluated, cycleCells);
+      const nextActive = new Set<string>(stale);
+      if (iterate) {
+        for (const key of cycleCells) nextActive.add(key);
+      }
+      if (this.spillChanged) {
+        for (const key of this.formulaCells) nextActive.add(key);
+      }
+      for (const key of nextActive) dirty.add(key);
+
+      if (nextActive.size === 0) break;
+      if (iterate && stale.size === 0 && cycleMaxChange < this.calcOptions.iterateDelta && !this.spillChanged) break;
+      active = nextActive;
     }
+  }
+
+  private pinCycleCells(cycleCells: Set<string>, dirty: Set<string>): void {
+    for (const key of cycleCells) {
+      const { sheetId, row, column } = this.parseGlobalKey(key);
+      const cell = this.cells.get(sheetId)?.get(cellKey(row, column));
+      if (cell && !valuesEqual(cell.value, num(0))) {
+        cell.value = num(0);
+        this.markCellWritten(key);
+      }
+      dirty.delete(key);
+    }
+  }
+
+  private markCellWritten(key: string): void {
+    const sequence = ++this.calculationClock;
+    this.writeSequences.set(key, sequence);
+    this.recentWrites.push({ address: this.parseGlobalKey(key), sequence });
+  }
+
+  private staleReaders(evaluated: string[], cycleCells: Set<string>): Set<string> {
+    const stale = new Set<string>();
+    const writes = this.recentWrites;
+    for (const key of evaluated) {
+      // Cycle cells are either pinned (iteration off) or intentionally
+      // re-evaluated (iteration on), not merely reordered and retried.
+      if (cycleCells.has(key)) continue;
+      const completed = this.completionSequences.get(key);
+      if (completed === undefined) continue;
+      let isStale = false;
+      for (const dep of this.runtimeCellDeps.get(key) ?? []) {
+        const owner = this.spills.get(dep) ?? dep;
+        if ((this.writeSequences.get(owner) ?? 0) > completed) {
+          isStale = true;
+          break;
+        }
+      }
+      if (!isStale) {
+        for (const range of this.runtimeReadRanges.get(key) ?? []) {
+          if (
+            writes.some(
+              (write) =>
+                write.sequence > completed &&
+                this.rangeContains(range, write.address.row, write.address.column, write.address.sheetId),
+            ) ||
+            [...this.spillRegions].some(
+              ([owner, region]) =>
+                this.rangesIntersect(range, region) && (this.writeSequences.get(owner) ?? 0) > completed,
+            )
+          ) {
+            isStale = true;
+            break;
+          }
+        }
+      }
+      if (isStale) stale.add(key);
+    }
+    return stale;
   }
 
   private addWithDependents(key: string, set: Set<string>): void {
     const stack = [key];
+    const expanded = new Set<string>();
     while (stack.length > 0) {
       const k = stack.pop()!;
-      if (set.has(k)) continue;
+      if (expanded.has(k)) continue;
+      expanded.add(k);
       set.add(k);
       for (const dep of this.dependents.get(k) ?? []) {
-        if (!set.has(dep)) stack.push(dep);
+        if (!expanded.has(dep)) stack.push(dep);
+      }
+      // References to spilled cells are stored at their physical coordinates,
+      // but their values are owned by the spill origin. Fan out directly to
+      // formulas that reference those coordinates instead of making every
+      // spill cell a graph node and rescanning all compact range dependencies
+      // for each one.
+      const spillRegion = this.spillRegions.get(k);
+      if (spillRegion) {
+        for (const [formulaKey, ranges] of this.rangeDeps) {
+          if (ranges.some((range) => this.rangesIntersect(range, spillRegion)) && !expanded.has(formulaKey)) {
+            stack.push(formulaKey);
+          }
+        }
+        for (const spillKey of this.spillTargets.get(k) ?? []) {
+          for (const dep of this.dependents.get(spillKey) ?? []) {
+            if (!expanded.has(dep)) stack.push(dep);
+          }
+        }
+      }
+      const address = this.parseGlobalKey(k);
+      for (const dep of this.rangeDependentsOf(address)) {
+        if (!expanded.has(dep)) stack.push(dep);
       }
     }
   }
@@ -287,11 +425,12 @@ export class Workbook {
     const visiting = new Set<string>();
     const visited = new Set<string>();
 
+    const depCache = new Map<string, Set<string>>();
     const visit = (k: string) => {
       if (visited.has(k)) return;
       if (visiting.has(k)) return; // cycle — skip
       visiting.add(k);
-      for (const dep of this.deps.get(k) ?? []) {
+      for (const dep of this.orderingDeps(k, depCache)) {
         if (keys.has(dep)) visit(dep);
       }
       visiting.delete(k);
@@ -310,11 +449,13 @@ export class Workbook {
     if (!cell?.formula) return;
     try {
       const node = parseFormula(cell.formula);
-      const flags = { volatile: false };
+      const flags: DependencyFlags = { volatile: false, ranges: [] };
       const deps = this.collectDeps(node, sheetId, row, column, new Set<string>(), flags);
       if (deps.has(key)) this.selfRefs.add(key);
       else this.selfRefs.delete(key);
       for (const dep of deps) this.addDep(key, dep);
+      if (flags.ranges.length > 0) this.rangeDeps.set(key, flags.ranges);
+      else this.rangeDeps.delete(key);
       if (flags.volatile) this.volatileCells.add(key);
       else this.volatileCells.delete(key);
     } catch {
@@ -328,14 +469,14 @@ export class Workbook {
     row: number,
     col: number,
     deps: Set<string>,
-    flags: { volatile: boolean },
+    flags: DependencyFlags,
   ): Set<string> {
     switch (node.kind) {
       case "reference":
         this.addReferenceDep(node, sheetId, row, col, deps);
         break;
       case "range":
-        this.addRangeDep(node, sheetId, deps);
+        this.addRangeDep(node, sheetId, deps, flags);
         break;
       case "name": {
         const resolved = this.names.get(node.name.toUpperCase());
@@ -345,8 +486,25 @@ export class Workbook {
         break;
       }
       case "function": {
-        if (this.volatileFunctions.has(node.name.toUpperCase())) flags.volatile = true;
-        for (const arg of node.args) this.collectDeps(arg, sheetId, row, col, deps, flags);
+        const upper = node.name.toUpperCase();
+        const volatility = this.functions.get(upper)?.volatility;
+        if (volatility === "volatile" || volatility === "semi-volatile") flags.volatile = true;
+        if (upper === "OFFSET") {
+          // OFFSET's first argument supplies only the anchor position. Its
+          // value is not read; the returned cells are the value dependencies.
+          this.addOffsetDeps(node, sheetId, deps, flags);
+          for (const arg of node.args.slice(1)) this.collectDeps(arg, sheetId, row, col, deps, flags);
+        } else if (upper === "INDIRECT") {
+          this.addIndirectOrderDeps(node, sheetId, row, col);
+          for (const arg of node.args) this.collectDeps(arg, sheetId, row, col, deps, flags);
+        } else if (upper === "LAMBDA") {
+          // A LAMBDA body is not executed where it is defined. Unqualified
+          // references are interpreted at the call site, so collecting them
+          // against the definition sheet creates false circular references.
+          for (const arg of node.args.slice(0, -1)) this.collectDeps(arg, sheetId, row, col, deps, flags);
+        } else {
+          for (const arg of node.args) this.collectDeps(arg, sheetId, row, col, deps, flags);
+        }
         break;
       }
       case "binary":
@@ -356,10 +514,14 @@ export class Workbook {
       case "union":
         for (const item of node.items) this.collectDeps(item, sheetId, row, col, deps, flags);
         break;
-      case "intersection":
-        this.collectDeps(node.left, sheetId, row, col, deps, flags);
-        this.collectDeps(node.right, sheetId, row, col, deps, flags);
+      case "intersection": {
+        // Only the intersected rectangle is a real precedent. Collecting both
+        // operands would make formulas such as A1=(A1:B2 B2:C3) look circular
+        // even though the intersection itself is just B2.
+        const rect = this.referenceRectFromNode(node, sheetId);
+        if (rect) this.addRectDep(rect, deps, flags);
         break;
+      }
       case "unary":
         this.collectDeps(node.expr, sheetId, row, col, deps, flags);
         break;
@@ -383,6 +545,132 @@ export class Workbook {
     return deps;
   }
 
+  private constantNumber(node: FormulaNode | undefined): number | undefined {
+    if (!node) return undefined;
+    if (node.kind === "literal" && typeof node.value === "number") return node.value;
+    if (node.kind === "unary") {
+      const inner = this.constantNumber(node.expr);
+      if (inner === undefined) return undefined;
+      if (node.op === "-") return -inner;
+      if (node.op === "+") return inner;
+      if (node.op === "%") return inner / 100;
+    }
+    return undefined;
+  }
+
+  private offsetArgumentNumber(node: FormulaNode | undefined, defaultValue: number): number | undefined {
+    if (!node || node.kind === "missing") return defaultValue;
+    return this.constantNumber(node);
+  }
+
+  private addIndirectOrderDeps(
+    node: Extract<FormulaNode, { kind: "function" }>,
+    sheetId: number,
+    row: number,
+    col: number,
+  ): void {
+    const textNode = node.args[0];
+    if (!textNode || textNode.kind !== "literal" || typeof textNode.value !== "string") return;
+    const styleNode = node.args[1];
+    if (
+      styleNode?.kind === "literal" &&
+      (styleNode.value === false || styleNode.value === 0)
+    ) return;
+    let text = textNode.value.trim();
+    let sheet = sheetId;
+    const bang = text.lastIndexOf("!");
+    if (bang >= 0) {
+      const resolved = this.sheetId(text.slice(0, bang).replace(/^'|'$/g, "").replace(/''/g, "'"));
+      if (resolved === undefined) return;
+      sheet = resolved;
+      text = text.slice(bang + 1);
+    }
+    if (text.includes(":")) return;
+    try {
+      const address = parseA1(text);
+      const from = this.globalKey(sheetId, row, col);
+      const to = this.globalKey(sheet, address.row, address.column);
+      let set = this.orderDeps.get(from);
+      if (!set) this.orderDeps.set(from, set = new Set());
+      set.add(to);
+    } catch {
+      // No statically known ordering hint.
+    }
+  }
+
+  private addOffsetDeps(
+    node: Extract<FormulaNode, { kind: "function" }>,
+    sheetId: number,
+    deps: Set<string>,
+    flags: DependencyFlags,
+  ): void {
+    const base = node.args[0];
+    if (!base) return;
+    const rect = this.referenceRectFromNode(base, sheetId);
+    if (!rect) return;
+    const rows = this.offsetArgumentNumber(node.args[1], 0);
+    const columns = this.offsetArgumentNumber(node.args[2], 0);
+    const height = this.offsetArgumentNumber(node.args[3], rect.endRow - rect.startRow + 1);
+    const width = this.offsetArgumentNumber(node.args[4], rect.endColumn - rect.startColumn + 1);
+    if (rows === undefined || columns === undefined || height === undefined || width === undefined) return;
+    const startRow = rect.startRow + Math.trunc(rows);
+    const startColumn = rect.startColumn + Math.trunc(columns);
+    if (startRow < 0 || startColumn < 0) return;
+    this.addRectDep({
+      sheetId: rect.sheetId,
+      startRow,
+      startColumn,
+      endRow: startRow + Math.abs(Math.trunc(height)) - 1,
+      endColumn: startColumn + Math.abs(Math.trunc(width)) - 1,
+    }, deps, flags);
+  }
+
+  private referenceRectFromNode(
+    node: FormulaNode,
+    sheetId: number,
+    depth = 0,
+  ): { sheetId: number; startRow: number; startColumn: number; endRow: number; endColumn: number } | undefined {
+    if (depth > 8) return undefined;
+    const resolveSheet = (sheet: string | undefined): number | undefined => {
+      if (sheet === undefined) return sheetId;
+      return this.sheetId(sheet);
+    };
+    if (node.kind === "reference") {
+      const id = resolveSheet(node.sheet);
+      if (id === undefined) return undefined;
+      return {
+        sheetId: id,
+        startRow: node.address.row,
+        startColumn: node.address.column,
+        endRow: node.address.row,
+        endColumn: node.address.column,
+      };
+    }
+    if (node.kind === "range") {
+      const id = resolveSheet(node.sheet);
+      if (id === undefined) return undefined;
+      return { sheetId: id, ...node.range };
+    }
+    if (node.kind === "intersection") {
+      const left = this.referenceRectFromNode(node.left, sheetId, depth + 1);
+      const right = this.referenceRectFromNode(node.right, sheetId, depth + 1);
+      if (!left || !right || left.sheetId !== right.sheetId) return undefined;
+      const startRow = Math.max(left.startRow, right.startRow);
+      const endRow = Math.min(left.endRow, right.endRow);
+      const startColumn = Math.max(left.startColumn, right.startColumn);
+      const endColumn = Math.min(left.endColumn, right.endColumn);
+      if (startRow > endRow || startColumn > endColumn) return undefined;
+      return { sheetId: left.sheetId, startRow, startColumn, endRow, endColumn };
+    }
+    if (node.kind === "name") {
+      const resolved = this.names.get(node.name.toUpperCase());
+      if (resolved && typeof resolved === "object" && "kind" in resolved) {
+        return this.referenceRectFromNode(resolved as FormulaNode, sheetId, depth + 1);
+      }
+    }
+    return undefined;
+  }
+
   private addReferenceDep(
     node: Extract<FormulaNode, { kind: "reference" }>,
     sheetId: number,
@@ -404,6 +692,7 @@ export class Workbook {
     node: Extract<FormulaNode, { kind: "range" }>,
     sheetId: number,
     deps: Set<string>,
+    flags: DependencyFlags,
   ): void {
     let id = sheetId;
     if (node.sheet) {
@@ -411,12 +700,89 @@ export class Workbook {
       if (resolved !== undefined) id = resolved;
       else return;
     }
-    const range = node.range;
-    for (let r = range.startRow; r <= range.endRow; r++) {
-      for (let c = range.startColumn; c <= range.endColumn; c++) {
-        deps.add(this.globalKey(id, r, c));
+    this.addRectDep({ sheetId: id, ...node.range }, deps, flags);
+  }
+
+  private addRectDep(range: RangeDependency, deps: Set<string>, flags: DependencyFlags): void {
+    const rows = range.endRow - range.startRow + 1;
+    const columns = range.endColumn - range.startColumn + 1;
+    if (rows <= 0 || columns <= 0) return;
+    // Small ranges stay as exact cell edges so circular-reference diagnostics
+    // remain precise. Large ranges are stored as rectangles instead of
+    // materializing potentially millions of graph edges.
+    if (rows * columns <= 1024) {
+      for (let r = range.startRow; r <= range.endRow; r++) {
+        for (let c = range.startColumn; c <= range.endColumn; c++) {
+          deps.add(this.globalKey(range.sheetId, r, c));
+        }
+      }
+      return;
+    }
+    flags.ranges.push(range);
+  }
+
+  private rangesIntersect(a: RangeDependency, b: RangeDependency): boolean {
+    return (
+      a.sheetId === b.sheetId &&
+      a.startRow <= b.endRow &&
+      a.endRow >= b.startRow &&
+      a.startColumn <= b.endColumn &&
+      a.endColumn >= b.startColumn
+    );
+  }
+
+  private rangeContains(range: RangeDependency, row: number, column: number, sheetId: number): boolean {
+    return (
+      range.sheetId === sheetId &&
+      row >= range.startRow &&
+      row <= range.endRow &&
+      column >= range.startColumn &&
+      column <= range.endColumn
+    );
+  }
+
+  private rangeDependentsOf(address: WorkbookCellAddress): string[] {
+    const out: string[] = [];
+    for (const [formulaKey, ranges] of this.rangeDeps) {
+      if (ranges.some((range) => this.rangeContains(range, address.row, address.column, address.sheetId))) {
+        out.push(formulaKey);
       }
     }
+    return out;
+  }
+
+  private orderingDeps(key: string, cache?: Map<string, Set<string>>): Set<string> {
+    const out = new Set(this.formulaDeps(key, cache));
+    for (const dep of this.orderDeps.get(key) ?? []) out.add(this.spills.get(dep) ?? dep);
+    return out;
+  }
+
+  private formulaDeps(key: string, cache?: Map<string, Set<string>>): Set<string> {
+    const cached = cache?.get(key);
+    if (cached) return cached;
+    const out = new Set<string>();
+    for (const dep of this.deps.get(key) ?? []) {
+      out.add(this.spills.get(dep) ?? dep);
+    }
+    for (const dep of this.runtimeCellDeps.get(key) ?? []) {
+      out.add(this.spills.get(dep) ?? dep);
+    }
+    const ranges = [...(this.rangeDeps.get(key) ?? []), ...(this.runtimeCompactRangeDeps.get(key) ?? [])];
+    if (ranges.length > 0) {
+      for (const formulaKey of this.formulaCells) {
+        const address = this.parseGlobalKey(formulaKey);
+        if (ranges.some((range) => this.rangeContains(range, address.row, address.column, address.sheetId))) {
+          out.add(formulaKey);
+        }
+      }
+      // A compact range can start inside a spill even when the spill origin is
+      // outside the range. Order the owner before formulas over that range.
+      for (const [owner, region] of this.spillRegions) {
+        if (ranges.some((range) => this.rangesIntersect(range, region))) out.add(owner);
+      }
+    }
+    cache?.set(key, out);
+    return out;
   }
 
   private addDep(from: string, to: string): void {
@@ -444,6 +810,12 @@ export class Workbook {
     }
     this.volatileCells.delete(key);
     this.selfRefs.delete(key);
+    this.rangeDeps.delete(key);
+    this.orderDeps.delete(key);
+    this.runtimeCellDeps.delete(key);
+    this.runtimeCompactRangeDeps.delete(key);
+    this.runtimeReadRanges.delete(key);
+    this.completionSequences.delete(key);
   }
 
   private ensureCell(sheetId: number, row: number, col: number): Cell {
@@ -524,18 +896,50 @@ export class Workbook {
     return out;
   }
 
-  private contextFor(sheetId: number, row: number, col: number): EvaluationContext {
+  private contextFor(
+    sheetId: number,
+    row: number,
+    col: number,
+    recorder?: {
+      cell(key: string): void;
+      range(range: RangeDependency): void;
+    },
+  ): EvaluationContext {
     const sheetName = this.sheets.get(sheetId)?.name;
     return {
       sheetId,
       sheetName,
       row,
       column: col,
-      getCell: (s, r, c) => this.getCell(s, r, c),
-      getRangeValues: (s, sr, sc, er, ec) => this.getRangeValues(s, sr, sc, er, ec),
+      getCell: (s, r, c) => {
+        const value = this.getCell(s, r, c);
+        const id = this.resolveSheet(s);
+        if (recorder && id !== undefined && r >= 0 && c >= 0) recorder.cell(this.globalKey(id, r, c));
+        return value;
+      },
+      getRangeValues: (s, sr, sc, er, ec) => {
+        const values = this.getRangeValues(s, sr, sc, er, ec);
+        const id = this.resolveSheet(s);
+        if (recorder && id !== undefined && er >= sr && ec >= sc) {
+          recorder.range({ sheetId: id, startRow: sr, startColumn: sc, endRow: er, endColumn: ec });
+        }
+        return values;
+      },
       getFormulaText: (s, r, c) => {
         const id = this.resolveSheet(s);
         return id === undefined ? undefined : this.getFormulaText(id, r, c);
+      },
+      getSpillRange: (s, r, c) => {
+        const id = this.resolveSheet(s);
+        if (id === undefined) return undefined;
+        const cell = this.cells.get(id)?.get(cellKey(r, c));
+        if (cell?.value?.kind !== "array") return undefined;
+        return {
+          startRow: r,
+          startColumn: c,
+          endRow: r + cell.value.height - 1,
+          endColumn: c + cell.value.width - 1,
+        };
       },
       resolveName: (name) => this.names.get(name.toUpperCase()),
       resolveTableColumn: () => [],
@@ -552,9 +956,16 @@ export class Workbook {
   private evaluateCell(sheetId: number, row: number, col: number): ExcelValue {
     const cell = this.cells.get(sheetId)?.get(cellKey(row, col));
     if (!cell || !cell.formula) return cell?.value ?? BLANK;
+    const key = this.globalKey(sheetId, row, col);
+    const readCells = new Set<string>();
+    const readRanges: RangeDependency[] = [];
+    const recorder = {
+      cell: (readKey: string) => readCells.add(readKey),
+      range: (range: RangeDependency) => readRanges.push(range),
+    };
     try {
       const node = parseFormula(cell.formula);
-      const ctx = this.contextFor(sheetId, row, col);
+      const ctx = this.contextFor(sheetId, row, col, recorder);
       const value = this.evaluator.evaluate(node, ctx);
       if (value.kind === "array") {
         return this.applySpill(sheetId, row, col, value);
@@ -563,7 +974,35 @@ export class Workbook {
       return value;
     } catch {
       return err(ExcelErrorCode.Value);
+    } finally {
+      this.commitRuntimeReads(key, readCells, readRanges);
     }
+  }
+
+  private commitRuntimeReads(key: string, readCells: Set<string>, readRanges: RangeDependency[]): void {
+    const cellDeps = new Set(readCells);
+    const compactRanges: RangeDependency[] = [];
+    for (const range of readRanges) {
+      const rows = range.endRow - range.startRow + 1;
+      const columns = range.endColumn - range.startColumn + 1;
+      if (rows <= 0 || columns <= 0) continue;
+      if (rows * columns <= 1024) {
+        for (let r = range.startRow; r <= range.endRow; r++) {
+          for (let c = range.startColumn; c <= range.endColumn; c++) {
+            cellDeps.add(this.globalKey(range.sheetId, r, c));
+          }
+        }
+      } else {
+        compactRanges.push(range);
+      }
+    }
+    if (cellDeps.size > 0) this.runtimeCellDeps.set(key, cellDeps);
+    else this.runtimeCellDeps.delete(key);
+    if (compactRanges.length > 0) this.runtimeCompactRangeDeps.set(key, compactRanges);
+    else this.runtimeCompactRangeDeps.delete(key);
+    if (readRanges.length > 0) this.runtimeReadRanges.set(key, readRanges);
+    else this.runtimeReadRanges.delete(key);
+    this.completionSequences.set(key, ++this.calculationClock);
   }
 
   private applySpill(sheetId: number, row: number, col: number, arr: ArrayValue): ExcelValue {
@@ -598,15 +1037,21 @@ export class Workbook {
       }
     }
 
-    const oldKeys = new Set<string>();
-    for (const [key, owner] of this.spills.entries()) {
-      if (owner === originKey) oldKeys.add(key);
-    }
-
+    const oldKeys = this.spillTargets.get(originKey) ?? new Set<string>();
     const changed = oldKeys.size !== desired.size || ![...desired].every((k) => oldKeys.has(k));
     if (!changed) return arr;
 
     this.clearSpill(sheetId, row, col);
+    if (desired.size > 0) {
+      this.spillTargets.set(originKey, new Set(desired));
+      this.spillRegions.set(originKey, {
+        sheetId,
+        startRow: row,
+        startColumn: col,
+        endRow,
+        endColumn: endCol,
+      });
+    }
     for (const key of desired) this.spills.set(key, originKey);
     this.spillChanged = true;
     return arr;
@@ -623,13 +1068,10 @@ export class Workbook {
 
   private clearSpill(sheetId: number, row: number, col: number): void {
     const originKey = this.globalKey(sheetId, row, col);
-    const removed: string[] = [];
-    for (const [key, owner] of this.spills.entries()) {
-      if (owner === originKey) {
-        removed.push(key);
-      }
-    }
-    if (removed.length === 0) return;
+    const removed = this.spillTargets.get(originKey);
+    if (!removed || removed.size === 0) return;
+    this.spillTargets.delete(originKey);
+    this.spillRegions.delete(originKey);
     for (const key of removed) this.spills.delete(key);
     this.spillChanged = true;
     // Blockers for this origin are no longer blocked by this origin.

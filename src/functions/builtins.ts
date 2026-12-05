@@ -25,7 +25,9 @@ import { registerForecastFunctions } from "./builtins-forecast.js";
 import { registerFormulaReplacementFunctions } from "./builtins-formula-replacement.js";
 import { registerMath2Functions } from "./builtins-math2.js";
 import { formatTextWithExcelFormat, formatWithExcelFormat } from "./text-format.js";
+import { serialFromDateParts1900, serialToDateParts1900, utcDateToSerial1900 } from "../model/date-serial.js";
 import { registerGoogleSheetsFunctions } from "./builtins-google-sheets.js";
+import { matchesCriteria, matchesWildcardPattern } from "./criteria.js";
 
 function fn(
   name: string,
@@ -33,38 +35,6 @@ function fn(
   evaluate: ExcelFunction["evaluate"],
 ): ExcelFunction {
   return { name, volatility, evaluate };
-}
-
-/**
- * COUNTIF / SUMIF criteria matching.
- * Supports: numbers, strings, ">5", "<=10", "<>abc", "*wild*", "?".
- */
-function matchesCriteria(cell: ExcelValue, criteria: ExcelValue): boolean {
-  if (criteria.kind === "number") {
-    return cell.kind === "number" && cell.value === criteria.value;
-  }
-  if (criteria.kind === "boolean") {
-    return cell.kind === "boolean" && cell.value === criteria.value;
-  }
-  if (criteria.kind !== "string") return false;
-  const s = criteria.value;
-  const opMatch = /^([<>]=?|<>|=)(.*)$/.exec(s);
-  if (opMatch) {
-    const op = opMatch[1]!;
-    const raw = opMatch[2]!;
-    const target = /^-?\d+(\.\d+)?$/.test(raw) ? num(Number(raw)) : str(raw);
-    const cmp = excelCompare(cell, target, op as "=" | "<>" | "<" | ">" | "<=" | ">=");
-    return cmp.kind === "boolean" && cmp.value;
-  }
-  // Wildcard
-  if (s.includes("*") || s.includes("?")) {
-    const cellStr = cell.kind === "string" ? cell.value : cell.kind === "number" ? String(cell.value) : "";
-    const pattern = "^" + s.replace(/\*/g, ".*").replace(/\?/g, ".") + "$";
-    return new RegExp(pattern, "i").test(cellStr);
-  }
-  // Exact (case-insensitive)
-  const cellStr = cell.kind === "string" ? cell.value : cell.kind === "number" ? String(cell.value) : "";
-  return cellStr.toLowerCase() === s.toLowerCase();
 }
 
 export function createBuiltinFunctions(): FunctionRegistry {
@@ -541,11 +511,84 @@ export function createBuiltinFunctions(): FunctionRegistry {
       if (!lookupArr || lookupArr.kind !== "array" || !returnArr || returnArr.kind !== "array") {
         return err(ExcelErrorCode.Value);
       }
-      for (let i = 0; i < lookupArr.values.length; i++) {
-        const cmp = excelCompare(lookup, lookupArr.values[i]!, "=");
-        if (cmp.kind === "boolean" && cmp.value) return returnArr.values[i] ?? err(ExcelErrorCode.NA);
+      if (lookupArr.width > 1 && lookupArr.height > 1) return err(ExcelErrorCode.Value);
+      const vertical = lookupArr.height >= lookupArr.width;
+      const count = vertical ? lookupArr.height : lookupArr.width;
+      if ((vertical && returnArr.height !== count) || (!vertical && returnArr.width !== count)) {
+        return err(ExcelErrorCode.Value);
       }
-      return args[3] ?? err(ExcelErrorCode.NA);
+      const matchModeValue = args[4] === undefined ? num(0) : excelCoerceNumber(args[4]);
+      const searchModeValue = args[5] === undefined ? num(1) : excelCoerceNumber(args[5]);
+      if (matchModeValue.kind !== "number" || searchModeValue.kind !== "number") return err(ExcelErrorCode.Value);
+      const matchMode = Math.trunc(matchModeValue.value);
+      const searchMode = Math.trunc(searchModeValue.value);
+      if (![0, -1, 1, 2].includes(matchMode) || ![1, -1, 2, -2].includes(searchMode)) {
+        return err(ExcelErrorCode.Value);
+      }
+
+      const itemAt = (index: number): ExcelValue =>
+        vertical ? lookupArr.values[index]! : lookupArr.values[index]!;
+      const compareValues = (a: ExcelValue, b: ExcelValue): number => {
+        const eq = excelCompare(a, b, "=");
+        if (eq.kind === "boolean" && eq.value) return 0;
+        const lt = excelCompare(a, b, "<");
+        if (lt.kind === "boolean" && lt.value) return -1;
+        return 1;
+      };
+      const exactMatch = (candidate: ExcelValue): boolean => {
+        if (matchMode === 2) {
+          if (lookup.kind !== "string" || candidate.kind !== "string") return false;
+          return matchesWildcardPattern(candidate.value, lookup.value);
+        }
+        const cmp = excelCompare(lookup, candidate, "=");
+        return cmp.kind === "boolean" && cmp.value;
+      };
+
+      const reverse = searchMode === -1 || searchMode === -2;
+      let found = -1;
+      const indices = Array.from({ length: count }, (_, i) => reverse ? count - 1 - i : i);
+      for (const i of indices) {
+        if (exactMatch(itemAt(i))) {
+          found = i;
+          break;
+        }
+      }
+
+      if (found < 0 && (matchMode === -1 || matchMode === 1)) {
+        let bestIndex = -1;
+        for (const i of indices) {
+          const candidate = itemAt(i);
+          const cmp = compareValues(candidate, lookup);
+          const eligible = matchMode === -1 ? cmp < 0 : cmp > 0;
+          if (!eligible) continue;
+          if (bestIndex < 0) {
+            bestIndex = i;
+            continue;
+          }
+          const best = itemAt(bestIndex);
+          const versusBest = compareValues(candidate, best);
+          // Approximate lookup chooses the extreme value on the requested side:
+          // the greatest lower value for -1, or the smallest greater value for 1.
+          if ((matchMode === -1 && versusBest > 0) || (matchMode === 1 && versusBest < 0)) {
+            bestIndex = i;
+          }
+        }
+        found = bestIndex;
+      }
+
+      if (found < 0) return args[3] ?? err(ExcelErrorCode.NA);
+      if (vertical) {
+        const values: ExcelValue[] = [];
+        for (let c = 0; c < returnArr.width; c++) values.push(returnArr.values[found * returnArr.width + c] ?? BLANK);
+        return values.length === 1
+          ? values[0]!
+          : { kind: "array", width: values.length, height: 1, values };
+      }
+      const values: ExcelValue[] = [];
+      for (let r = 0; r < returnArr.height; r++) values.push(returnArr.values[r * returnArr.width + found] ?? BLANK);
+      return values.length === 1
+        ? values[0]!
+        : { kind: "array", width: 1, height: values.length, values };
     }),
   );
 
@@ -556,9 +599,8 @@ export function createBuiltinFunctions(): FunctionRegistry {
       const m = excelCoerceNumber(args[1] ?? BLANK);
       const d = excelCoerceNumber(args[2] ?? BLANK);
       if (y.kind !== "number" || m.kind !== "number" || d.kind !== "number") return err(ExcelErrorCode.Value);
-      const dt = new Date(Date.UTC(y.value, m.value - 1, d.value));
-      const epoch = Date.UTC(1899, 11, 30);
-      return num((dt.getTime() - epoch) / 86400000);
+      const serial = serialFromDateParts1900(y.value, m.value, d.value);
+      return serial === null ? err(ExcelErrorCode.Num) : num(serial);
     }),
   );
   add(fn("TODAY", "semi-volatile", (args, ctx) => {
@@ -572,23 +614,23 @@ export function createBuiltinFunctions(): FunctionRegistry {
   add(fn("YEAR", "none", (args) => {
     const n = excelCoerceNumber(args[0] ?? BLANK);
     if (n.kind !== "number") return n;
-    const epoch = Date.UTC(1899, 11, 30);
-    const d = new Date(epoch + n.value * 86400000);
-    return num(d.getUTCFullYear());
+    if (n.value < 0) return err(ExcelErrorCode.Num);
+    const parts = serialToDateParts1900(n.value);
+    return parts ? num(parts.year) : err(ExcelErrorCode.Num);
   }));
   add(fn("MONTH", "none", (args) => {
     const n = excelCoerceNumber(args[0] ?? BLANK);
     if (n.kind !== "number") return n;
-    const epoch = Date.UTC(1899, 11, 30);
-    const d = new Date(epoch + n.value * 86400000);
-    return num(d.getUTCMonth() + 1);
+    if (n.value < 0) return err(ExcelErrorCode.Num);
+    const parts = serialToDateParts1900(n.value);
+    return parts ? num(parts.month) : err(ExcelErrorCode.Num);
   }));
   add(fn("DAY", "none", (args) => {
     const n = excelCoerceNumber(args[0] ?? BLANK);
     if (n.kind !== "number") return n;
-    const epoch = Date.UTC(1899, 11, 30);
-    const d = new Date(epoch + n.value * 86400000);
-    return num(d.getUTCDate());
+    if (n.value < 0) return err(ExcelErrorCode.Num);
+    const parts = serialToDateParts1900(n.value);
+    return parts ? num(parts.day) : err(ExcelErrorCode.Num);
   }));
 
   // Info
@@ -638,36 +680,91 @@ export function createBuiltinFunctions(): FunctionRegistry {
     fn("UNIQUE", "none", (args) => {
       const arr = args[0];
       if (!arr || arr.kind !== "array") return err(ExcelErrorCode.Value);
-      const seen = new Set<string>();
-      const out: ExcelValue[] = [];
-      for (let i = 0; i < arr.height; i++) {
-        const row = arr.values.slice(i * arr.width, (i + 1) * arr.width);
-        const key = JSON.stringify(row);
-        if (!seen.has(key)) {
-          seen.add(key);
-          out.push(...row);
+      const byColValue = args[1] === undefined ? bool(false) : excelCoerceBoolean(args[1]);
+      const exactlyOnceValue = args[2] === undefined ? bool(false) : excelCoerceBoolean(args[2]);
+      if (byColValue.kind !== "boolean" || exactlyOnceValue.kind !== "boolean") return err(ExcelErrorCode.Value);
+      const byCol = byColValue.value;
+      const unitCount = byCol ? arr.width : arr.height;
+      const unitSize = byCol ? arr.height : arr.width;
+      const unitAt = (index: number): ExcelValue[] => {
+        const out: ExcelValue[] = [];
+        for (let j = 0; j < unitSize; j++) {
+          out.push(byCol ? arr.values[j * arr.width + index]! : arr.values[index * arr.width + j]!);
         }
+        return out;
+      };
+      const counts = new Map<string, number>();
+      const units: Array<{ key: string; values: ExcelValue[] }> = [];
+      for (let i = 0; i < unitCount; i++) {
+        const values = unitAt(i);
+        const key = JSON.stringify(values);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+        units.push({ key, values });
       }
-      return { kind: "array", width: arr.width, height: out.length / arr.width, values: out };
+      const seen = new Set<string>();
+      const selected: ExcelValue[][] = [];
+      for (const unit of units) {
+        if (exactlyOnceValue.value ? counts.get(unit.key) !== 1 : seen.has(unit.key)) continue;
+        seen.add(unit.key);
+        selected.push(unit.values);
+      }
+      if (selected.length === 0) return err(ExcelErrorCode.Calc);
+      const values: ExcelValue[] = [];
+      if (byCol) {
+        for (let r = 0; r < arr.height; r++) {
+          for (const unit of selected) values.push(unit[r] ?? BLANK);
+        }
+        return { kind: "array", width: selected.length, height: arr.height, values };
+      }
+      for (const unit of selected) values.push(...unit);
+      return { kind: "array", width: arr.width, height: selected.length, values };
     }),
   );
+
   add(
     fn("SORT", "none", (args) => {
       const arr = args[0];
       if (!arr || arr.kind !== "array") return err(ExcelErrorCode.Value);
-      const rows: ExcelValue[][] = [];
-      for (let i = 0; i < arr.height; i++) {
-        rows.push(arr.values.slice(i * arr.width, (i + 1) * arr.width));
+      const sortIndexValue = args[1] === undefined ? num(1) : excelCoerceNumber(args[1]);
+      const sortOrderValue = args[2] === undefined ? num(1) : excelCoerceNumber(args[2]);
+      const byColValue = args[3] === undefined ? bool(false) : excelCoerceBoolean(args[3]);
+      if (sortIndexValue.kind !== "number" || sortOrderValue.kind !== "number" || byColValue.kind !== "boolean") {
+        return err(ExcelErrorCode.Value);
       }
-      rows.sort((a, b) => {
-        const av = a[0];
-        const bv = b[0];
-        if (av?.kind === "number" && bv?.kind === "number") return av.value - bv.value;
-        return String(av).localeCompare(String(bv));
+      const sortIndex = Math.trunc(sortIndexValue.value);
+      const sortOrder = Math.trunc(sortOrderValue.value);
+      const byCol = byColValue.value;
+      if (![1, -1].includes(sortOrder)) return err(ExcelErrorCode.Value);
+      const dimension = byCol ? arr.width : arr.height;
+      if (sortIndex < 1 || sortIndex > (byCol ? arr.height : arr.width)) return err(ExcelErrorCode.Value);
+      const compareValues = (a: ExcelValue | undefined, b: ExcelValue | undefined): number => {
+        const x = a ?? BLANK;
+        const y = b ?? BLANK;
+        const eq = excelCompare(x, y, "=");
+        if (eq.kind === "boolean" && eq.value) return 0;
+        const lt = excelCompare(x, y, "<");
+        return lt.kind === "boolean" && lt.value ? -1 : 1;
+      };
+      const indexes = Array.from({ length: dimension }, (_, i) => i);
+      indexes.sort((ai, bi) => {
+        const av = byCol ? arr.values[(sortIndex - 1) * arr.width + ai] : arr.values[ai * arr.width + sortIndex - 1];
+        const bv = byCol ? arr.values[(sortIndex - 1) * arr.width + bi] : arr.values[bi * arr.width + sortIndex - 1];
+        return compareValues(av, bv) * sortOrder;
       });
-      return { kind: "array", width: arr.width, height: arr.height, values: rows.flat() };
+      const values: ExcelValue[] = [];
+      if (byCol) {
+        for (let r = 0; r < arr.height; r++) {
+          for (const c of indexes) values.push(arr.values[r * arr.width + c] ?? BLANK);
+        }
+      } else {
+        for (const r of indexes) {
+          for (let c = 0; c < arr.width; c++) values.push(arr.values[r * arr.width + c] ?? BLANK);
+        }
+      }
+      return { kind: "array", width: arr.width, height: arr.height, values };
     }),
   );
+
   add(
     fn("SEQUENCE", "none", (args) => {
       const rows = excelCoerceNumber(args[0] ?? num(1));
@@ -692,30 +789,72 @@ export function createBuiltinFunctions(): FunctionRegistry {
     fn("RANDARRAY", "volatile", (args, ctx) => {
       const rows = excelCoerceNumber(args[0] ?? num(1));
       const cols = excelCoerceNumber(args[1] ?? num(1));
-      if (rows.kind !== "number" || cols.kind !== "number") return err(ExcelErrorCode.Value);
+      const min = excelCoerceNumber(args[2] ?? num(0));
+      const max = excelCoerceNumber(args[3] ?? num(1));
+      const integerValue = args[4] === undefined ? bool(false) : excelCoerceBoolean(args[4]);
+      if (rows.kind !== "number" || cols.kind !== "number" || min.kind !== "number" || max.kind !== "number" || integerValue.kind !== "boolean") {
+        return err(ExcelErrorCode.Value);
+      }
+      if (min.value > max.value) return err(ExcelErrorCode.Value);
       const rh = Math.max(1, Math.floor(rows.value));
       const cw = Math.max(1, Math.floor(cols.value));
       const values: ExcelValue[] = [];
-      for (let i = 0; i < rh * cw; i++) values.push(num(ctx.random()));
+      for (let i = 0; i < rh * cw; i++) {
+        const random = ctx.random();
+        values.push(num(integerValue.value
+          ? Math.floor(min.value + random * (max.value - min.value + 1))
+          : min.value + random * (max.value - min.value)));
+      }
       return { kind: "array", width: cw, height: rh, values };
     }),
   );
+
   add(
     fn("TOCOL", "none", (args) => {
       const arr = args[0];
-      if (arr && arr.kind === "array") {
-        return { kind: "array", width: 1, height: arr.values.length, values: [...arr.values] };
+      const input = arr?.kind === "array" ? arr : { kind: "array" as const, width: 1, height: 1, values: [arr ?? BLANK] };
+      const ignoreValue = args[1] === undefined ? num(0) : excelCoerceNumber(args[1]);
+      const scanValue = args[2] === undefined ? bool(false) : excelCoerceBoolean(args[2]);
+      if (ignoreValue.kind !== "number" || scanValue.kind !== "boolean") return err(ExcelErrorCode.Value);
+      const ignore = Math.trunc(ignoreValue.value);
+      if (![0, 1, 2, 3].includes(ignore)) return err(ExcelErrorCode.Value);
+      const keep = (v: ExcelValue): boolean =>
+        !((ignore === 1 || ignore === 3) && (v.kind === "blank" || v.kind === "omitted")) &&
+        !((ignore === 2 || ignore === 3) && v.kind === "error");
+      const values: ExcelValue[] = [];
+      if (scanValue.value) {
+        for (let c = 0; c < input.width; c++) for (let r = 0; r < input.height; r++) {
+          const v = input.values[r * input.width + c] ?? BLANK;
+          if (keep(v)) values.push(v);
+        }
+      } else {
+        for (const v of input.values) if (keep(v)) values.push(v);
       }
-      return { kind: "array", width: 1, height: 1, values: [args[0] ?? BLANK] };
+      return { kind: "array", width: 1, height: values.length, values };
     }),
   );
   add(
     fn("TOROW", "none", (args) => {
       const arr = args[0];
-      if (arr && arr.kind === "array") {
-        return { kind: "array", width: arr.values.length, height: 1, values: [...arr.values] };
+      const input = arr?.kind === "array" ? arr : { kind: "array" as const, width: 1, height: 1, values: [arr ?? BLANK] };
+      const ignoreValue = args[1] === undefined ? num(0) : excelCoerceNumber(args[1]);
+      const scanValue = args[2] === undefined ? bool(false) : excelCoerceBoolean(args[2]);
+      if (ignoreValue.kind !== "number" || scanValue.kind !== "boolean") return err(ExcelErrorCode.Value);
+      const ignore = Math.trunc(ignoreValue.value);
+      if (![0, 1, 2, 3].includes(ignore)) return err(ExcelErrorCode.Value);
+      const keep = (v: ExcelValue): boolean =>
+        !((ignore === 1 || ignore === 3) && (v.kind === "blank" || v.kind === "omitted")) &&
+        !((ignore === 2 || ignore === 3) && v.kind === "error");
+      const values: ExcelValue[] = [];
+      if (scanValue.value) {
+        for (let c = 0; c < input.width; c++) for (let r = 0; r < input.height; r++) {
+          const v = input.values[r * input.width + c] ?? BLANK;
+          if (keep(v)) values.push(v);
+        }
+      } else {
+        for (const v of input.values) if (keep(v)) values.push(v);
       }
-      return { kind: "array", width: 1, height: 1, values: [args[0] ?? BLANK] };
+      return { kind: "array", width: values.length, height: 1, values };
     }),
   );
   add(fn("RAND", "volatile", (_a, ctx) => num(ctx.random())));
@@ -1121,8 +1260,8 @@ export function createBuiltinFunctions(): FunctionRegistry {
     if (a?.kind === "array") return num(a.width);
     return num(1);
   }));
-  add(fn("INDIRECT", "none", () => err(ExcelErrorCode.Ref)));
-  add(fn("OFFSET", "none", () => err(ExcelErrorCode.Ref)));
+  add(fn("INDIRECT", "volatile", () => err(ExcelErrorCode.Ref)));
+  add(fn("OFFSET", "volatile", () => err(ExcelErrorCode.Ref)));
   add(fn("TYPE", "none", (args) => {
     const v = args[0] ?? BLANK;
     if (v.kind === "number") return num(1);
@@ -1165,9 +1304,8 @@ export function createBuiltinFunctions(): FunctionRegistry {
     const m = excelCoerceNumber(args[1] ?? BLANK);
     const d = excelCoerceNumber(args[2] ?? BLANK);
     if (y.kind !== "number" || m.kind !== "number" || d.kind !== "number") return err(ExcelErrorCode.Value);
-    const epoch = Date.UTC(1899, 11, 30);
-    const dt = Date.UTC(y.value, m.value - 1, d.value);
-    return num(Math.round((dt - epoch) / 86400000));
+    const serial = serialFromDateParts1900(y.value, m.value, d.value);
+    return serial === null ? err(ExcelErrorCode.Num) : num(serial);
   }));
   add(fn("HOUR", "none", (args) => {
     const n = excelCoerceNumber(args[0] ?? BLANK);
@@ -1232,8 +1370,7 @@ export function createBuiltinFunctions(): FunctionRegistry {
     if (!s || s.kind !== "string") return err(ExcelErrorCode.Value);
     const d = Date.parse(s.value);
     if (isNaN(d)) return err(ExcelErrorCode.Value);
-    const epoch = Date.UTC(1899, 11, 30);
-    return num(Math.round((d - epoch) / 86400000));
+    return num(utcDateToSerial1900(new Date(d)));
   }));
 
   // Financial

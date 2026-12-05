@@ -248,7 +248,7 @@ describe("Extra functions toward full compatibility", () => {
   });
 
   it("ISOMITTED detects omitted LAMBDA arguments", () => {
-    expect(ev.evaluateText("LET(f, LAMBDA(a, b, IF(ISOMITTED(b), a, a+b)), f(5))", ctx())).toEqual(num(5));
+    expect(ev.evaluateText("LET(f, LAMBDA(a, b, IF(ISOMITTED(b), a, a+b)), f(5,))", ctx())).toEqual(num(5));
     expect(ev.evaluateText("LET(f, LAMBDA(a, b, IF(ISOMITTED(b), a, a+b)), f(5, 3))", ctx())).toEqual(num(8));
   });
 
