@@ -35,6 +35,25 @@ describe("review regression fixes", () => {
     expect(wb.getValue(sheet, 1, 2)).toEqual(num(15));
   });
 
+  it("tracks the cells returned by a constant OFFSET", () => {
+    const wb = new Workbook();
+    const sheet = wb.addSheet();
+    wb.setFormula(sheet, 0, 3, "=OFFSET(C1,0,0)");
+    wb.setFormula(sheet, 0, 2, '=INDIRECT("A1")*2');
+    wb.setValue(sheet, 0, 0, num(2));
+    expect(wb.getValue(sheet, 0, 3)).toEqual(num(4));
+    wb.setValue(sheet, 0, 0, num(3));
+    expect(wb.getValue(sheet, 0, 2)).toEqual(num(6));
+    expect(wb.getValue(sheet, 0, 3)).toEqual(num(6));
+  });
+
+  it("detects a direct circular reference through OFFSET", () => {
+    const wb = new Workbook();
+    const sheet = wb.addSheet();
+    wb.setFormula(sheet, 0, 0, "=OFFSET(A1,0,0)");
+    expect(wb.getValue(sheet, 0, 0)).toEqual(num(0));
+  });
+
   it("propagates same-shape spill updates to references to spilled cells", () => {
     const wb = new Workbook();
     const sheet = wb.addSheet();

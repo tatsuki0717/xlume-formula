@@ -351,7 +351,15 @@ export class Workbook {
       result.push(k);
     };
 
-    for (const k of keys) visit(k);
+    // Volatile dynamic references read cells that cannot be represented in the
+    // static graph. Calculate ordinary precedents first so those reads see the
+    // current pass rather than a stale value whenever no sharper edge exists.
+    for (const k of keys) {
+      if (!this.volatileCells.has(k)) visit(k);
+    }
+    for (const k of keys) {
+      if (this.volatileCells.has(k)) visit(k);
+    }
     return result;
   }
 
@@ -402,11 +410,14 @@ export class Workbook {
         const upper = node.name.toUpperCase();
         const volatility = this.functions.get(upper)?.volatility;
         if (volatility === "volatile" || volatility === "semi-volatile") flags.volatile = true;
-        // OFFSET's first argument supplies only the anchor position. Its cell
-        // value is not read, so treating it as a value dependency can turn a
-        // spill that merely covers the anchor into a false circular reference.
-        const args = upper === "OFFSET" ? node.args.slice(1) : node.args;
-        for (const arg of args) this.collectDeps(arg, sheetId, row, col, deps, flags);
+        if (upper === "OFFSET") {
+          // OFFSET's first argument supplies only the anchor position. Its
+          // value is not read; the returned cells are the value dependencies.
+          this.addOffsetDeps(node, sheetId, deps, flags);
+          for (const arg of node.args.slice(1)) this.collectDeps(arg, sheetId, row, col, deps, flags);
+        } else {
+          for (const arg of node.args) this.collectDeps(arg, sheetId, row, col, deps, flags);
+        }
         break;
       }
       case "binary":
@@ -445,6 +456,51 @@ export class Workbook {
         break;
     }
     return deps;
+  }
+
+  private constantNumber(node: FormulaNode | undefined): number | undefined {
+    if (!node) return undefined;
+    if (node.kind === "literal" && typeof node.value === "number") return node.value;
+    if (node.kind === "unary") {
+      const inner = this.constantNumber(node.expr);
+      if (inner === undefined) return undefined;
+      if (node.op === "-") return -inner;
+      if (node.op === "+") return inner;
+      if (node.op === "%") return inner / 100;
+    }
+    return undefined;
+  }
+
+  private offsetArgumentNumber(node: FormulaNode | undefined, defaultValue: number): number | undefined {
+    if (!node || node.kind === "missing") return defaultValue;
+    return this.constantNumber(node);
+  }
+
+  private addOffsetDeps(
+    node: Extract<FormulaNode, { kind: "function" }>,
+    sheetId: number,
+    deps: Set<string>,
+    flags: DependencyFlags,
+  ): void {
+    const base = node.args[0];
+    if (!base) return;
+    const rect = this.referenceRectFromNode(base, sheetId);
+    if (!rect) return;
+    const rows = this.offsetArgumentNumber(node.args[1], 0);
+    const columns = this.offsetArgumentNumber(node.args[2], 0);
+    const height = this.offsetArgumentNumber(node.args[3], rect.endRow - rect.startRow + 1);
+    const width = this.offsetArgumentNumber(node.args[4], rect.endColumn - rect.startColumn + 1);
+    if (rows === undefined || columns === undefined || height === undefined || width === undefined) return;
+    const startRow = rect.startRow + Math.trunc(rows);
+    const startColumn = rect.startColumn + Math.trunc(columns);
+    if (startRow < 0 || startColumn < 0) return;
+    this.addRectDep({
+      sheetId: rect.sheetId,
+      startRow,
+      startColumn,
+      endRow: startRow + Math.abs(Math.trunc(height)) - 1,
+      endColumn: startColumn + Math.abs(Math.trunc(width)) - 1,
+    }, deps, flags);
   }
 
   private referenceRectFromNode(
