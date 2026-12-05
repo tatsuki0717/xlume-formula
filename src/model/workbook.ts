@@ -28,6 +28,19 @@ interface Cell {
   value?: ExcelValue;
 }
 
+interface RangeDependency {
+  sheetId: number;
+  startRow: number;
+  startColumn: number;
+  endRow: number;
+  endColumn: number;
+}
+
+interface DependencyFlags {
+  volatile: boolean;
+  ranges: RangeDependency[];
+}
+
 function cellKey(row: number, col: number): string {
   return `${row}:${col}`;
 }
@@ -84,6 +97,8 @@ export class Workbook {
   private deps = new Map<string, Set<string>>();
   /** Reverse dependency graph: key -> set of keys that depend on it. */
   private dependents = new Map<string, Set<string>>();
+  /** Compact large-range dependencies, keyed by dependent formula cell. */
+  private rangeDeps = new Map<string, RangeDependency[]>();
   /** Formula cells that contain volatile functions. */
   private volatileCells = new Set<string>();
   /** Formula cells whose formula references their own cell (self-loop,
@@ -93,11 +108,6 @@ export class Workbook {
   private spillChanged = false;
   /** Cells that are currently blocking a dynamic-array spill: blocker key -> origins. */
   private spillBlockers = new Map<string, Set<string>>();
-
-  private volatileFunctions = new Set<string>([
-    "RAND", "RANDBETWEEN", "RANDARRAY", "NOW", "TODAY",
-    "INFO", "CELL", "INDIRECT", "OFFSET", "INDEX",
-  ]);
 
   private nextSheetId = 1;
 
@@ -130,7 +140,7 @@ export class Workbook {
       }
       // DFS from start's dependencies looking for a path back to start.
       const seen = new Set<string>();
-      const stack = [...(this.deps.get(start) ?? [])];
+      const stack = [...this.formulaDeps(start)];
       while (stack.length > 0) {
         const k = stack.pop()!;
         if (k === start) {
@@ -139,7 +149,7 @@ export class Workbook {
         }
         if (seen.has(k)) continue;
         seen.add(k);
-        for (const d of this.deps.get(k) ?? []) stack.push(d);
+        if (this.formulaCells.has(k)) for (const d of this.formulaDeps(k)) stack.push(d);
       }
     }
     return cycles;
@@ -161,6 +171,10 @@ export class Workbook {
 
   defineName(name: string, value: ExcelValue | FormulaNode): void {
     this.names.set(name.toUpperCase(), value);
+    // Name resolution is part of dependency collection, so changing a name can
+    // change the graph itself. Rebuild and recalculate conservatively.
+    for (const key of this.formulaCells) this.rebuildDeps(key);
+    this.recalcAll();
   }
 
   setFormula(sheetId: number, row: number, col: number, formula: string): void {
@@ -219,7 +233,10 @@ export class Workbook {
     for (const key of changedKeys) {
       this.addWithDependents(key, dirty);
     }
-    for (const key of this.volatileCells) dirty.add(key);
+    for (const key of this.volatileCells) {
+      dirty.add(key);
+      this.addWithDependents(key, dirty);
+    }
 
     // Circular references (C-007): with iteration off, Excel pins cycle
     // cells to 0 and calculates everything else against that. With
@@ -266,6 +283,7 @@ export class Workbook {
         }
       }
       if (iterate && cycleMaxChange < this.calcOptions.iterateDelta && !this.spillChanged) break;
+      if (!iterate && !this.spillChanged) break;
       if (!changed && !this.spillChanged) break;
       // A spill shape changed or a volatile/dynamic value changed:
       // recompute all formula cells that might be affected by spills.
@@ -277,12 +295,18 @@ export class Workbook {
 
   private addWithDependents(key: string, set: Set<string>): void {
     const stack = [key];
+    const expanded = new Set<string>();
     while (stack.length > 0) {
       const k = stack.pop()!;
-      if (set.has(k)) continue;
+      if (expanded.has(k)) continue;
+      expanded.add(k);
       set.add(k);
       for (const dep of this.dependents.get(k) ?? []) {
-        if (!set.has(dep)) stack.push(dep);
+        if (!expanded.has(dep)) stack.push(dep);
+      }
+      const address = this.parseGlobalKey(k);
+      for (const dep of this.rangeDependentsOf(address)) {
+        if (!expanded.has(dep)) stack.push(dep);
       }
     }
   }
@@ -292,11 +316,12 @@ export class Workbook {
     const visiting = new Set<string>();
     const visited = new Set<string>();
 
+    const depCache = new Map<string, Set<string>>();
     const visit = (k: string) => {
       if (visited.has(k)) return;
       if (visiting.has(k)) return; // cycle — skip
       visiting.add(k);
-      for (const dep of this.deps.get(k) ?? []) {
+      for (const dep of this.formulaDeps(k, depCache)) {
         if (keys.has(dep)) visit(dep);
       }
       visiting.delete(k);
@@ -315,11 +340,13 @@ export class Workbook {
     if (!cell?.formula) return;
     try {
       const node = parseFormula(cell.formula);
-      const flags = { volatile: false };
+      const flags: DependencyFlags = { volatile: false, ranges: [] };
       const deps = this.collectDeps(node, sheetId, row, column, new Set<string>(), flags);
       if (deps.has(key)) this.selfRefs.add(key);
       else this.selfRefs.delete(key);
       for (const dep of deps) this.addDep(key, dep);
+      if (flags.ranges.length > 0) this.rangeDeps.set(key, flags.ranges);
+      else this.rangeDeps.delete(key);
       if (flags.volatile) this.volatileCells.add(key);
       else this.volatileCells.delete(key);
     } catch {
@@ -333,14 +360,14 @@ export class Workbook {
     row: number,
     col: number,
     deps: Set<string>,
-    flags: { volatile: boolean },
+    flags: DependencyFlags,
   ): Set<string> {
     switch (node.kind) {
       case "reference":
         this.addReferenceDep(node, sheetId, row, col, deps);
         break;
       case "range":
-        this.addRangeDep(node, sheetId, deps);
+        this.addRangeDep(node, sheetId, deps, flags);
         break;
       case "name": {
         const resolved = this.names.get(node.name.toUpperCase());
@@ -350,7 +377,8 @@ export class Workbook {
         break;
       }
       case "function": {
-        if (this.volatileFunctions.has(node.name.toUpperCase())) flags.volatile = true;
+        const volatility = this.functions.get(node.name.toUpperCase())?.volatility;
+        if (volatility === "volatile" || volatility === "semi-volatile") flags.volatile = true;
         for (const arg of node.args) this.collectDeps(arg, sheetId, row, col, deps, flags);
         break;
       }
@@ -366,13 +394,7 @@ export class Workbook {
         // operands would make formulas such as A1=(A1:B2 B2:C3) look circular
         // even though the intersection itself is just B2.
         const rect = this.referenceRectFromNode(node, sheetId);
-        if (rect) {
-          for (let r = rect.startRow; r <= rect.endRow; r++) {
-            for (let c = rect.startColumn; c <= rect.endColumn; c++) {
-              deps.add(this.globalKey(rect.sheetId, r, c));
-            }
-          }
-        }
+        if (rect) this.addRectDep(rect, deps, flags);
         break;
       }
       case "unary":
@@ -465,6 +487,7 @@ export class Workbook {
     node: Extract<FormulaNode, { kind: "range" }>,
     sheetId: number,
     deps: Set<string>,
+    flags: DependencyFlags,
   ): void {
     let id = sheetId;
     if (node.sheet) {
@@ -472,12 +495,62 @@ export class Workbook {
       if (resolved !== undefined) id = resolved;
       else return;
     }
-    const range = node.range;
-    for (let r = range.startRow; r <= range.endRow; r++) {
-      for (let c = range.startColumn; c <= range.endColumn; c++) {
-        deps.add(this.globalKey(id, r, c));
+    this.addRectDep({ sheetId: id, ...node.range }, deps, flags);
+  }
+
+  private addRectDep(range: RangeDependency, deps: Set<string>, flags: DependencyFlags): void {
+    const rows = range.endRow - range.startRow + 1;
+    const columns = range.endColumn - range.startColumn + 1;
+    if (rows <= 0 || columns <= 0) return;
+    // Small ranges stay as exact cell edges so circular-reference diagnostics
+    // remain precise. Large ranges are stored as rectangles instead of
+    // materializing potentially millions of graph edges.
+    if (rows * columns <= 1024) {
+      for (let r = range.startRow; r <= range.endRow; r++) {
+        for (let c = range.startColumn; c <= range.endColumn; c++) {
+          deps.add(this.globalKey(range.sheetId, r, c));
+        }
+      }
+      return;
+    }
+    flags.ranges.push(range);
+  }
+
+  private rangeContains(range: RangeDependency, row: number, column: number, sheetId: number): boolean {
+    return (
+      range.sheetId === sheetId &&
+      row >= range.startRow &&
+      row <= range.endRow &&
+      column >= range.startColumn &&
+      column <= range.endColumn
+    );
+  }
+
+  private rangeDependentsOf(address: WorkbookCellAddress): string[] {
+    const out: string[] = [];
+    for (const [formulaKey, ranges] of this.rangeDeps) {
+      if (ranges.some((range) => this.rangeContains(range, address.row, address.column, address.sheetId))) {
+        out.push(formulaKey);
       }
     }
+    return out;
+  }
+
+  private formulaDeps(key: string, cache?: Map<string, Set<string>>): Set<string> {
+    const cached = cache?.get(key);
+    if (cached) return cached;
+    const out = new Set<string>(this.deps.get(key) ?? []);
+    const ranges = this.rangeDeps.get(key) ?? [];
+    if (ranges.length > 0) {
+      for (const formulaKey of this.formulaCells) {
+        const address = this.parseGlobalKey(formulaKey);
+        if (ranges.some((range) => this.rangeContains(range, address.row, address.column, address.sheetId))) {
+          out.add(formulaKey);
+        }
+      }
+    }
+    cache?.set(key, out);
+    return out;
   }
 
   private addDep(from: string, to: string): void {
@@ -505,6 +578,7 @@ export class Workbook {
     }
     this.volatileCells.delete(key);
     this.selfRefs.delete(key);
+    this.rangeDeps.delete(key);
   }
 
   private ensureCell(sheetId: number, row: number, col: number): Cell {

@@ -1475,7 +1475,9 @@ export function parseR1C1Range(
 export function flattenArgs(args: ExcelValue[]): ExcelValue[] {
   const out: ExcelValue[] = [];
   for (const a of args) {
-    if (a.kind === "array") out.push(...a.values);
+    if (a.kind === "array") {
+      for (const item of a.values) out.push(item);
+    }
     else out.push(a);
   }
   return out;
