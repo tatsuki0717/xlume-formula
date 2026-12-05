@@ -171,7 +171,7 @@ export class Workbook {
     this.formulaCells.add(key);
     this.clearSpill(sheetId, row, col);
     this.rebuildDeps(key);
-    const dirty = [key, ...this.blockerOrigins(key)];
+    const dirty = [key, ...this.spillOwnerFor(key), ...this.blockerOrigins(key)];
     this.recalcDirty(dirty);
   }
 
@@ -183,8 +183,13 @@ export class Workbook {
     this.formulaCells.delete(key);
     this.clearSpill(sheetId, row, col);
     this.rebuildDeps(key);
-    const dirty = [key, ...this.blockerOrigins(key)];
+    const dirty = [key, ...this.spillOwnerFor(key), ...this.blockerOrigins(key)];
     this.recalcDirty(dirty);
+  }
+
+  private spillOwnerFor(key: string): string[] {
+    const owner = this.spills.get(key);
+    return owner ? [owner] : [];
   }
 
   private blockerOrigins(key: string): string[] {
@@ -592,6 +597,18 @@ export class Workbook {
       getFormulaText: (s, r, c) => {
         const id = this.resolveSheet(s);
         return id === undefined ? undefined : this.getFormulaText(id, r, c);
+      },
+      getSpillRange: (s, r, c) => {
+        const id = this.resolveSheet(s);
+        if (id === undefined) return undefined;
+        const cell = this.cells.get(id)?.get(cellKey(r, c));
+        if (cell?.value?.kind !== "array") return undefined;
+        return {
+          startRow: r,
+          startColumn: c,
+          endRow: r + cell.value.height - 1,
+          endColumn: c + cell.value.width - 1,
+        };
       },
       resolveName: (name) => this.names.get(name.toUpperCase()),
       resolveTableColumn: () => [],

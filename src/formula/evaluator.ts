@@ -151,37 +151,18 @@ export class FormulaEvaluator {
       }
       case "unary": {
         const v = this.evaluate(node.expr, ctx);
-        if (node.op === "-") return excelMultiply(v, num(-1));
-        if (node.op === "+") return excelCoerceNumber(v);
-        if (node.op === "%") return excelDivide(excelCoerceNumber(v), num(100));
-        return err(ExcelErrorCode.Value);
+        if (v.kind === "array") {
+          return {
+            ...v,
+            values: v.values.map((item) => this.evaluateUnaryScalar(node.op, item)),
+          };
+        }
+        return this.evaluateUnaryScalar(node.op, v);
       }
       case "binary": {
         const l = this.evaluate(node.left, ctx);
         const r = this.evaluate(node.right, ctx);
-        switch (node.op) {
-          case "+":
-            return excelAdd(l, r);
-          case "-":
-            return excelSubtract(l, r);
-          case "*":
-            return excelMultiply(l, r);
-          case "/":
-            return excelDivide(l, r);
-          case "^":
-            return excelPower(l, r);
-          case "&":
-            return excelConcat(l, r);
-          case "=":
-          case "<>":
-          case "<":
-          case ">":
-          case "<=":
-          case ">=":
-            return excelCompare(l, r, node.op);
-          default:
-            return err(ExcelErrorCode.Value);
-        }
+        return this.evaluateBinaryValues(l, r, node.op);
       }
       case "reference":
         if (node.address.row < 0) return err(ExcelErrorCode.Ref);
@@ -338,9 +319,22 @@ export class FormulaEvaluator {
       }
       case "external":
         return err(ExcelErrorCode.Ref);
-      case "spill":
+      case "spill": {
+        if (node.expr.kind === "reference") {
+          const sheet = node.expr.sheet ?? ctx.sheetId;
+          const region = ctx.getSpillRange?.(sheet, node.expr.address.row, node.expr.address.column);
+          if (!region) return err(ExcelErrorCode.Ref);
+          return {
+            kind: "array",
+            width: region.endColumn - region.startColumn + 1,
+            height: region.endRow - region.startRow + 1,
+            values: ctx.getRangeValues(sheet, region.startRow, region.startColumn, region.endRow, region.endColumn),
+          };
+        }
+        return this.evaluate(node.expr, ctx);
+      }
       case "implicitIntersection": {
-        if (node.kind === "implicitIntersection" && node.expr.kind === "range") {
+        if (node.expr.kind === "range") {
           // @ on a range: pick the element on the formula cell's row (for a
           // vertical range), column (horizontal), or both (2-D block).
           // Outside the range's span Excel returns #VALUE!.
@@ -379,6 +373,69 @@ export class FormulaEvaluator {
       default:
         return err(ExcelErrorCode.Value);
     }
+  }
+
+  private evaluateUnaryScalar(op: string, value: ExcelValue): ExcelValue {
+    if (op === "-") return excelMultiply(value, num(-1));
+    if (op === "+") return excelCoerceNumber(value);
+    if (op === "%") return excelDivide(excelCoerceNumber(value), num(100));
+    return err(ExcelErrorCode.Value);
+  }
+
+  private evaluateBinaryScalar(left: ExcelValue, right: ExcelValue, op: string): ExcelValue {
+    switch (op) {
+      case "+":
+        return excelAdd(left, right);
+      case "-":
+        return excelSubtract(left, right);
+      case "*":
+        return excelMultiply(left, right);
+      case "/":
+        return excelDivide(left, right);
+      case "^":
+        return excelPower(left, right);
+      case "&":
+        return excelConcat(left, right);
+      case "=":
+      case "<>":
+      case "<":
+      case ">":
+      case "<=":
+      case ">=":
+        return excelCompare(left, right, op);
+      default:
+        return err(ExcelErrorCode.Value);
+    }
+  }
+
+  private evaluateBinaryValues(left: ExcelValue, right: ExcelValue, op: string): ExcelValue {
+    if (left.kind !== "array" && right.kind !== "array") {
+      return this.evaluateBinaryScalar(left, right, op);
+    }
+    const a: ArrayValue = left.kind === "array" ? left : { kind: "array", width: 1, height: 1, values: [left] };
+    const b: ArrayValue = right.kind === "array" ? right : { kind: "array", width: 1, height: 1, values: [right] };
+    const height = Math.max(a.height, b.height);
+    const width = Math.max(a.width, b.width);
+    if (
+      (a.height !== 1 && a.height !== height) ||
+      (b.height !== 1 && b.height !== height) ||
+      (a.width !== 1 && a.width !== width) ||
+      (b.width !== 1 && b.width !== width)
+    ) {
+      return err(ExcelErrorCode.Value);
+    }
+    const at = (arr: ArrayValue, row: number, column: number): ExcelValue => {
+      const rr = arr.height === 1 ? 0 : row;
+      const cc = arr.width === 1 ? 0 : column;
+      return arr.values[rr * arr.width + cc] ?? BLANK;
+    };
+    const values: ExcelValue[] = [];
+    for (let row = 0; row < height; row++) {
+      for (let column = 0; column < width; column++) {
+        values.push(this.evaluateBinaryScalar(at(a, row, column), at(b, row, column), op));
+      }
+    }
+    return { kind: "array", width, height, values };
   }
 
   evaluateText(formula: string, ctx: EvaluationContext): ExcelValue {
