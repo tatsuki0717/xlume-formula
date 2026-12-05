@@ -25,6 +25,7 @@ import { registerForecastFunctions } from "./builtins-forecast.js";
 import { registerFormulaReplacementFunctions } from "./builtins-formula-replacement.js";
 import { registerMath2Functions } from "./builtins-math2.js";
 import { formatTextWithExcelFormat, formatWithExcelFormat } from "./text-format.js";
+import { serialFromDateParts1900, serialToDateParts1900, utcDateToSerial1900 } from "../model/date-serial.js";
 import { registerGoogleSheetsFunctions } from "./builtins-google-sheets.js";
 
 function fn(
@@ -556,9 +557,8 @@ export function createBuiltinFunctions(): FunctionRegistry {
       const m = excelCoerceNumber(args[1] ?? BLANK);
       const d = excelCoerceNumber(args[2] ?? BLANK);
       if (y.kind !== "number" || m.kind !== "number" || d.kind !== "number") return err(ExcelErrorCode.Value);
-      const dt = new Date(Date.UTC(y.value, m.value - 1, d.value));
-      const epoch = Date.UTC(1899, 11, 30);
-      return num((dt.getTime() - epoch) / 86400000);
+      const serial = serialFromDateParts1900(y.value, m.value, d.value);
+      return serial === null ? err(ExcelErrorCode.Num) : num(serial);
     }),
   );
   add(fn("TODAY", "semi-volatile", (args, ctx) => {
@@ -572,23 +572,23 @@ export function createBuiltinFunctions(): FunctionRegistry {
   add(fn("YEAR", "none", (args) => {
     const n = excelCoerceNumber(args[0] ?? BLANK);
     if (n.kind !== "number") return n;
-    const epoch = Date.UTC(1899, 11, 30);
-    const d = new Date(epoch + n.value * 86400000);
-    return num(d.getUTCFullYear());
+    if (n.value < 0) return err(ExcelErrorCode.Num);
+    const parts = serialToDateParts1900(n.value);
+    return parts ? num(parts.year) : err(ExcelErrorCode.Num);
   }));
   add(fn("MONTH", "none", (args) => {
     const n = excelCoerceNumber(args[0] ?? BLANK);
     if (n.kind !== "number") return n;
-    const epoch = Date.UTC(1899, 11, 30);
-    const d = new Date(epoch + n.value * 86400000);
-    return num(d.getUTCMonth() + 1);
+    if (n.value < 0) return err(ExcelErrorCode.Num);
+    const parts = serialToDateParts1900(n.value);
+    return parts ? num(parts.month) : err(ExcelErrorCode.Num);
   }));
   add(fn("DAY", "none", (args) => {
     const n = excelCoerceNumber(args[0] ?? BLANK);
     if (n.kind !== "number") return n;
-    const epoch = Date.UTC(1899, 11, 30);
-    const d = new Date(epoch + n.value * 86400000);
-    return num(d.getUTCDate());
+    if (n.value < 0) return err(ExcelErrorCode.Num);
+    const parts = serialToDateParts1900(n.value);
+    return parts ? num(parts.day) : err(ExcelErrorCode.Num);
   }));
 
   // Info
@@ -1165,9 +1165,8 @@ export function createBuiltinFunctions(): FunctionRegistry {
     const m = excelCoerceNumber(args[1] ?? BLANK);
     const d = excelCoerceNumber(args[2] ?? BLANK);
     if (y.kind !== "number" || m.kind !== "number" || d.kind !== "number") return err(ExcelErrorCode.Value);
-    const epoch = Date.UTC(1899, 11, 30);
-    const dt = Date.UTC(y.value, m.value - 1, d.value);
-    return num(Math.round((dt - epoch) / 86400000));
+    const serial = serialFromDateParts1900(y.value, m.value, d.value);
+    return serial === null ? err(ExcelErrorCode.Num) : num(serial);
   }));
   add(fn("HOUR", "none", (args) => {
     const n = excelCoerceNumber(args[0] ?? BLANK);
@@ -1232,8 +1231,7 @@ export function createBuiltinFunctions(): FunctionRegistry {
     if (!s || s.kind !== "string") return err(ExcelErrorCode.Value);
     const d = Date.parse(s.value);
     if (isNaN(d)) return err(ExcelErrorCode.Value);
-    const epoch = Date.UTC(1899, 11, 30);
-    return num(Math.round((d - epoch) / 86400000));
+    return num(utcDateToSerial1900(new Date(d)));
   }));
 
   // Financial
